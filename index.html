@@ -333,7 +333,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=2;
+const APPVER=3;
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -1946,6 +1946,7 @@ function updCard(){const u=(window.__updUrl||"");
 function renderHelp(){updWorkTab();renderMe();const v=$("viewHelp");const hidden=TYPES.filter(t=>TCFG.hide.includes(t.id));
   if(!devMode()){
     v.innerHTML=`<div class="helpgrid">${selfCard()}
+     <section class="hcard"><h3>🔄 تحديث البرنامج</h3><p class="hint">النسخة الحالية: <b>${APPVER}</b>. البرنامج يتحدّث تلقائياً أول ما يفتح إذا أكو انترنت. تگدرين تضغطين «تحقق الآن» حتى تجيبين آخر نسخة بدون ما تسكّرين البرنامج.</p><button type="button" class="go" id="updNow" style="width:auto;margin:0;padding:8px 20px">🔄 تحقق من التحديثات الآن</button><div class="msg" id="updMsg"></div></section>
      <section class="hcard"><h3>🔧 الإعدادات المتقدمة — للمطور</h3><p class="hint">إدارة الحسابات، والنسخ الاحتياطية، وتخصيص الأزرار والصيغ، وسجل عمل الجميع — كلها بيد المطور فقط، للحفاظ على سلامة البرنامج. إذا تحتاجين تغيير، راجعي المطور. يدخل من شاشة الدخول بزر «🔧 دخول المطور».</p></section>
      </div>${HELP_HTML}`;
     return}
