@@ -333,7 +333,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=5;
+const APPVER=6;
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -1551,7 +1551,7 @@ async function rdScan(blob,quad){try{const r=await fetch("/api/scan"+(quad?"?qua
   return{blob:await r.blob(),info}}catch(e){return null}}
 function rot180(b){return new Promise((res,rej)=>{const im=new Image();im.onload=()=>{const c=document.createElement("canvas");c.width=im.width;c.height=im.height;const g=c.getContext("2d");g.translate(c.width,c.height);g.rotate(Math.PI);g.drawImage(im,0,0);URL.revokeObjectURL(im.src);c.toBlob(x=>x?res(x):rej(new Error("rot")),"image/jpeg",.9)};im.onerror=rej;im.src=URL.createObjectURL(b)})}
 /* ===== الموبايل: الصور توصل من الآيفون على الهوتسبوت ===== */
-let PHONE=null,phoneNew=0,qrLoaded=false,plainPhotos=[];
+let PHONE=null,phoneNew=0,qrLoaded=false,plainPhotos=[],phoneIp=null;
 async function phoneInfo(){try{const r=await fetch("/api/phone");if(!r.ok)return null;PHONE=await r.json();return PHONE}catch(e){return null}}
 function loadQr(cb){if(window.qrcode){cb();return}if(qrLoaded)return;qrLoaded=true;const sc=document.createElement("script");sc.src="/qrcode.js";sc.onload=()=>{cb();if(!$("viewRead").hidden)renderRead()};document.head.appendChild(sc)}
 
@@ -1560,13 +1560,13 @@ const PHONE_HOW=`<details class="how"><summary>شلون أربط الموباي�
  <div><b>🤖 أندرويد (سامسونگ وغيرها)</b><ol><li>الإعدادات ← <b>الاتصالات</b> (أو «الشبكة والإنترنت») ← <b>نقطة الاتصال والربط</b> ← <b>نقطة الاتصال المحمولة</b> ← تشغيل.</li><li>أو اسحبي الشاشة من فوق واضغطي <b>«نقطة اتصال»</b>.</li><li>اضغطي على اسم «نقطة الاتصال المحمولة» حتى تشوفين اسم الشبكة وكلمة السر.</li><li>لقراءة الرمز: افتحي <b>الكاميرا</b> أو <b>Google Lens</b> ووجّهيها على الرمز، واضغطي الرابط. إذا ما قرا الرمز، اكتبي الرابط اللي تحته بمتصفح الموبايل (Chrome).</li></ol></div>
  <div><b>💻 اللابتوب</b><ol><li>اضغطي أيقونة <b>الواي فاي</b> يمين أسفل الشاشة، جنب الساعة.</li><li>اختاري اسم الموبايل ← <b>اتصال</b> ← اكتبي كلمة السر. أشّري «اتصال تلقائي» حتى يرتبط وحده كل مرة.</li><li>ارجعي هنا واضغطي <b>«تحديث»</b> إذا الرمز ما طلع.</li><li>حتى ما ينصرف رصيد الموبايل على تحديثات الويندوز: الإعدادات ← الشبكة ← Wi-Fi ← اسم الموبايل ← فعّلي <b>«اتصال محدود الاستخدام»</b>.</li></ol></div>
  <div><b>📶 إذا بالمركز راوتر (بي نت أو بدون نت)</b><ol><li>ما تحتاجين هوتسبوت: اربطي اللابتوب والموبايل على <b>نفس شبكة الراوتر</b>، واللابتوب ممكن بالسلك هم.</li><li>ارجعي هنا واضغطي <b>«تحديث»</b>، وصوّري الرمز الجديد.</li><li>إذا الموبايل ما فتح الصفحة: بعض الراوترات بيها «شبكة ضيوف» (Guest) تمنع الأجهزة تشوف بعضها، اربطي الاثنين على الشبكة الرئيسية مو شبكة الضيوف.</li><li>إذا الويندوز سأل «شبكة عامة أو خاصة؟» اختاري <b>خاصة</b>، وإذا سأل عن جدار الحماية اختاري «سماح».</li></ol></div></div></details>`;
-function phoneBox(){if(!PHONE)return"";const ip=PHONE.ips[0];
-  if(!ip)return`<details class="phone" open><summary>📱 التصوير من الموبايل</summary><p class="hint">اللابتوب مو مربوط بأي شبكة. شغّلي الهوتسبوت من الموبايل (آيفون أو أندرويد)، واربطي اللابتوب عليه من الواي فاي، وبعدين اضغطي <button type="button" class="ghost" id="phRe">تحديث</button></p>${PHONE_HOW.replace("<details class=\"how\">","<details class=\"how\" open>")}</details>`;
+function phoneBox(){if(!PHONE)return"";const ips=PHONE.ips||[];const ip=(phoneIp&&ips.includes(phoneIp))?phoneIp:ips[0];
+  if(!ip)return`<details class="phone" open><summary>📱 التصوير من الموبايل</summary><p class="hint">اللابتوب مو مربوط بأي شبكة. اربطي اللابتوب والموبايل على <b>نفس الشبكة</b> — راوتر المركز أو هوتسبوت الموبايل — وبعدين اضغطي <button type="button" class="ghost" id="phRe">تحديث</button></p>${PHONE_HOW.replace("<details class=\"how\">","<details class=\"how\" open>")}</details>`;
   const url=`http://${ip}:${PHONE.port}/phone?k=${encodeURIComponent(PHONE.key)}`;let svg="";
   if(window.qrcode){const q=qrcode(0,"M");q.addData(url);q.make();svg=q.createSvgTag({cellSize:5,margin:2,scalable:true})}else loadQr(()=>{});
   return`<details class="phone"${rdQ.length||rdStage.length?"":" open"}><summary>📱 التصوير من الموبايل</summary><div class="phrow"><div class="qr">${svg||"…"}</div><ol class="hint" style="margin:0">
-   <li>الموبايل واللابتوب على نفس الهوتسبوت (آيفون أو أندرويد).</li><li>افتحي كاميرا الموبايل ووجّهيها على الرمز، واضغطي الرابط اللي يطلع.</li><li>صوّري الكتب. كل صورة توصل هنا لحالها، وتتعدّل مثل السكنر.</li>
-   <li class="mute">أول مرة إذا الويندوز سأل عن جدار الحماية، اختاري «سماح» وأشّري على كل الشبكات.</li></ol></div><div class="hint" dir="ltr" style="text-align:left;font-size:12px">${esc(url)} <button type="button" class="ghost" id="phRe" style="min-height:28px;padding:0 10px">تحديث</button></div>${PHONE_HOW}</details>`}
+   <li>الموبايل واللابتوب على <b>نفس الشبكة</b> — راوتر المركز أو هوتسبوت الموبايل.</li><li>افتحي كاميرا الموبايل ووجّهيها على الرمز، واضغطي الرابط اللي يطلع.</li><li>صوّري الكتب. كل صورة توصل هنا لحالها، وتتعدّل مثل السكنر.</li>
+   <li class="mute">أول مرة إذا الويندوز سأل عن جدار الحماية، اختاري «سماح» وأشّري على كل الشبكات.</li></ol></div>${ips.length>1?`<div class="hint">إذا ما فتح الرمز، جرّبي عنوان ثاني: ${ips.map(a=>`<button type="button" class="ghost" data-ip="${esc(a)}" style="min-height:30px;padding:2px 10px;margin:2px${a===ip?';background:var(--navy);color:#fff':''}">${esc(a)}</button>`).join("")}</div>`:""}<div class="hint" dir="ltr" style="text-align:left;font-size:12px">${esc(url)} <button type="button" class="ghost" id="phRe" style="min-height:28px;padding:0 10px">تحديث</button></div>${PHONE_HOW}</details>`}
 async function phonePoll(){if(!PHONE)return;try{const r=await fetch("/api/inbox");if(r.ok){const j=await r.json();
     for(const id of j.items){const b=await fetch("/api/inbox/"+id);if(!b.ok)continue;const blob=await b.blob();await fetch("/api/inbox/"+id,{method:"DELETE"});
       const f=new File([blob],"phone_"+id+".jpg",{type:"image/jpeg"});rdStage.push({id:"s"+Math.random().toString(36).slice(2,8),file:f,url:URL.createObjectURL(f),g:null,phone:1});phoneNew++}
@@ -1702,6 +1702,7 @@ function rdWire(){const v=$("viewRead");
   v.addEventListener("click",e=>{const t=e.target.closest("button,.nm,.bx");if(!t)return;const it=rdQ.find(q=>q.id===rdCur);
     if(t.dataset.st){const id=t.dataset.st;const i=rdSel.indexOf(id);if(i>=0)rdSel.splice(i,1);else rdSel.push(id);renderRead();return}
     if(t.id==="phRe"){phoneInfo().then(()=>renderRead());return}
+    if(t.dataset.ip){phoneIp=t.dataset.ip;renderRead();return}
     if(t.dataset.pldl){const x=plainPhotos.find(z=>z.id===t.dataset.pldl);if(x)deliver(x.blob,"صورة_"+t.dataset.pldl+".jpg",$("plMsg"));return}
     if(t.dataset.plpr){const x=plainPhotos.find(z=>z.id===t.dataset.plpr);if(x)printPlain(x);return}
     if(t.dataset.plrm){const i=plainPhotos.findIndex(z=>z.id===t.dataset.plrm);if(i>=0){URL.revokeObjectURL(plainPhotos[i].url);plainPhotos.splice(i,1)}renderRead();return}
