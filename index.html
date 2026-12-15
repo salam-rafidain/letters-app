@@ -333,7 +333,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=7;
+const APPVER=8;
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -1236,9 +1236,8 @@ function renderStaff(){
   const q=norm($("stQ").value).trim();
   const rows=staff.map((x,i)=>[x,i]).filter(([x])=>!q||norm(x.n+" "+x.t).includes(q)).sort((a,b)=>a[0].n.localeCompare(b[0].n,"ar"));
   const gn=docsOf({n:"عام"}).length;
-  $("stList").innerHTML=(gn&&!q?`<div class="strow"><button type="button" class="stname" data-file="gen">📁 كتب عامة (ما تخص موظف)<small>${nDocs(gn)}</small></button></div>`:"")+(rows.length?rows.map(([x,i])=>`<div class="strow"><button type="button" class="stname" data-file="${i}" title="فتح الإضبارة">${esc(x.n)}<small>${(()=>{const n=docsOf(x).length;return n?nDocs(n):"الإضبارة"})()}</small></button>
+  $("stList").innerHTML=(gn&&!q?`<div class="strow"><button type="button" class="stname" data-file="gen">📁 كتب عامة (ما تخص موظف)<small>${nDocs(gn)}</small></button></div>`:"")+(rows.length?rows.map(([x,i])=>`<div class="strow"><button type="button" class="stname" data-file="${i}" title="فتح الإضبارة">${esc(x.n)}${(()=>{const n=docsOf(x).length;return n?`<small>${nDocs(n)}</small>`:""})()}</button>
     <input data-st="${i}" value="${esc(x.t)}" placeholder="العنوان الوظيفي" aria-label="العنوان الوظيفي">
-    <button type="button" class="ghost" data-file="${i}">📁 الإضبارة</button>
     <button type="button" class="x" data-sd="${i}" aria-label="حذف">×</button></div>`).join(""):`<div class="empty">ماكو أسماء.</div>`)}
 const openCards=new Set();let assetsNs=null;
 const ID=/^[A-Za-z0-9_.:-]{1,200}$/;
