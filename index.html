@@ -333,7 +333,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=3;
+const APPVER=4;
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -1239,8 +1239,8 @@ function renderStaff(){
   $("stList").innerHTML=(gn&&!q?`<div class="strow"><button type="button" class="stname" data-file="gen">📁 كتب عامة (ما تخص موظف)<small>${nDocs(gn)}</small></button></div>`:"")+(rows.length?rows.map(([x,i])=>`<div class="strow"><button type="button" class="stname" data-file="${i}" title="فتح الإضبارة">${esc(x.n)}<small>${(()=>{const n=docsOf(x).length;return n?nDocs(n):"الإضبارة"})()}</small></button>
     <select data-sg="${i}" aria-label="الجنس"><option value="m"${x.g==="m"?" selected":""}>ذكر</option><option value="f"${x.g==="f"?" selected":""}>أنثى</option></select>
     <input data-st="${i}" value="${esc(x.t)}" placeholder="العنوان الوظيفي" aria-label="العنوان الوظيفي">
-    <button type="button" class="ghost${hasCard(x)?"":" dim"}" data-card="${i}" aria-expanded="${openCards.has(x.n)}">${hasCard(x)?"البطاقة":"+ بطاقة"}</button>
-    <button type="button" class="x" data-sd="${i}" aria-label="حذف">×</button></div>${openCards.has(x.n)?cardPanel(x,i):""}`).join(""):`<div class="empty">ماكو أسماء.</div>`)}
+    <button type="button" class="ghost" data-file="${i}">📁 الإضبارة</button>
+    <button type="button" class="x" data-sd="${i}" aria-label="حذف">×</button></div>`).join(""):`<div class="empty">ماكو أسماء.</div>`)}
 const openCards=new Set();let assetsNs=null;
 const ID=/^[A-Za-z0-9_.:-]{1,200}$/;
 const cardSrc=(x,side)=>{const a=x[side==="F"?"ff":"fb"];if(a&&ID.test(a))return"/_blob/"+a;if(x.c&&!x.noc)return`cards/${x.c}${side}.jpg`;return""};
@@ -1290,7 +1290,7 @@ let docTypesX={};try{docTypesX=JSON.parse(localStorage.getItem("letters_doctypes
 const typesFor=c=>[...new Set([...(ED_TYPES[c]||[]),...(docTypesX[c]||[])])];
 const allTypes=()=>[...new Set([...Object.keys(ED_TYPES).flatMap(typesFor),...RD_TYPES.map(t=>t[1])])];
 function learnType(c,t){t=String(t||"").trim();if(!t||typesFor(c).includes(t))return;(docTypesX[c]=docTypesX[c]||[]).push(t);try{localStorage.setItem("letters_doctypes",JSON.stringify(docTypesX))}catch(e){}}
-let edDocs=[],edStore=null,edEmp=null,edTab="life",edF={q:"",y:"",t:""},edUnlocked=false,edEdit=null,edAddOpen=false;
+let edDocs=[],edStore=null,edEmp=null,edTab="life",edF={q:"",y:"",t:""},edUnlocked=false,edEdit=null,edAddOpen=false,edCardOpen=false;
 const edCatName=k=>(ED_CATS.find(c=>c[0]===k)||[k,"أخرى"])[1].replace(" 🔒","");
 const edD=s=>String(s||"").trim().replace(/-/g,"/");
 const dShow=d=>!d?"بدون تاريخ":d==="بلا"?"بلا تاريخ":d;
@@ -1326,7 +1326,7 @@ function edStatus(x,items){const f=x.g==="f";
 async function sha(s){try{const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("letters:"+s));return[...new Uint8Array(b)].map(v=>v.toString(16).padStart(2,"0")).join("")}catch(e){return"p"+[...s].reduce((h,c)=>(h*31+c.charCodeAt(0))>>>0,7)}}
 const pinHash=()=>{try{return localStorage.getItem("letters_pin")||""}catch(e){return""}};
 const pageSrc=p=>"/_blob/"+p.id;
-function openFile(x){edEmp=x.n;edTab="life";edF={q:"",y:"",t:""};edAddOpen=false;edEdit=null;
+function openFile(x){edEmp=x.n;edTab="life";edF={q:"",y:"",t:""};edAddOpen=false;edEdit=null;edCardOpen=false;
   $("viewStaff").hidden=true;$("viewNew").hidden=true;$("viewArch").hidden=true;$("viewFile").hidden=false;
   for(const b of $("views").children)b.setAttribute("aria-pressed",b.dataset.view==="staff");renderFile();window.scrollTo({top:0})}
 function curEmp(){return staff.find(s=>s.n===edEmp)||{n:edEmp,g:"m",t:""}}
@@ -1343,7 +1343,8 @@ function renderFile(){
   let h=`<div class="edhead">${photo?`<img src="${esc(photo)}" alt="البطاقة الموحدة">`:`<div class="noph">ماكو بطاقة</div>`}
    <div><h2>${esc(x.n)}</h2><div class="meta"><span>${esc(x.t||"—")}</span>${st?`<span class="chip ${stc}">${st}</span>`:""}</div>
    <div class="meta"><span>${docs.length?nDocs(docs.length)+" مؤرشفة":"ماكو وثائق مؤرشفة بعد"}</span>${all.length-docs.length?`<span>${nBooks(all.length-docs.length)} صادر من المولّد</span>`:""}${all[0]?`<span>آخر وثيقة: ${esc(all[0].date||"—")}</span>`:""}${first?`<span>أول تعيين/مباشرة: ${esc(first.date||"—")}</span>`:""}</div></div>
-   <div class="edacts"><button type="button" class="ghost" id="edBack">→ رجوع لقائمة الموظفين</button>${x.n==="عام"?"":`<button type="button" class="ghost" id="edNewL">✎ سوي كتاب ${x.g==="f"?"لهاي الموظفة":"لهذا الموظف"}</button>`}<button type="button" class="ghost" id="edPrint">🖨 طباعة الإضبارة كاملة</button></div></div>
+   <div class="edacts"><button type="button" class="ghost" id="edBack">→ رجوع لقائمة الموظفين</button>${x.n==="عام"?"":`<button type="button" class="ghost" id="edNewL">✎ سوي كتاب ${x.g==="f"?"لهاي الموظفة":"لهذا الموظف"}</button>`}<button type="button" class="ghost" id="edPrint">🖨 طباعة الإضبارة كاملة</button>${x.n==="عام"?"":`<button type="button" class="ghost" id="edCard">🪪 البطاقة الموحدة</button>`}</div></div>
+  ${edCardOpen&&x.n!=="عام"?`<div class="edcardwrap"><h3 style="margin:0 0 8px">🪪 البطاقة الموحدة</h3>${cardPanel(x,staff.findIndex(s=>s.n===x.n))}</div>`:""}
   <div class="edcheck"><b>اكتمال الإضبارة ${nok}/${ck.length}</b>${ck.map(([l,ok])=>`<span class="ck ${ok?"ok":"no"}">${ok?"✓":"✗"} ${l}</span>`).join("")}</div>
   <div class="edtabs" role="group" aria-label="أقسام الإضبارة">${tabs.map(([k,l])=>`<button type="button" data-et="${k}" aria-pressed="${k===edTab}">${l}<small>${cnt(k)}</small></button>`).join("")}</div>
   <div class="filters"><button type="button" class="go" id="edAddBtn" style="width:auto;margin:0;padding:8px 20px;min-height:44px">${edAddOpen?"× إغلاق":"+ إضافة وثيقة يدوياً"}</button><button type="button" class="ghost" id="edRead" style="min-height:44px">📷 قراءة كتب بالصور</button>
@@ -1424,7 +1425,12 @@ function edPrint(){const x=curEmp(),locked=!!pinHash()&&!edUnlocked;
     const done=()=>{document.body.classList.remove("printing");pa.innerHTML="";window.removeEventListener("afterprint",done)};window.addEventListener("afterprint",done);
     try{window.print()}catch(e){done()}})}
 $("viewFile").addEventListener("input",e=>{if(e.target.id==="edQ"){edF.q=e.target.value;$("edBody").innerHTML=edBody(curEmp(),edItems(curEmp(),true),!!pinHash()&&!edUnlocked)}});
-$("viewFile").addEventListener("change",e=>{const t=e.target;
+$("viewFile").addEventListener("change",async e=>{const t=e.target;
+  if(t.dataset.up){const i=+t.dataset.i,side=t.dataset.up,f=t.files[0];if(!f||!assetsNs||!staff[i])return;
+    const m=document.querySelector(`[data-cmsg="${i}"]`);if(m){m.className="msg";m.textContent="جاري الرفع…"}
+    try{const blob=await shrink(f);const r=await assetsNs.upload(blob);const k=side==="F"?"ff":"fb";const old=staff[i][k];
+      staff=staff.map((x,j)=>j===i?{...x,[k]:r.id}:x);await staffSave();if(old&&ID.test(old))assetsNs.delete(old).catch(()=>{});renderFile()}
+    catch(err){if(m){m.className="msg bad";m.textContent="ما انرفعت الصورة"}}return}
   if(t.id==="edY"||t.id==="edT"){edF[t.id==="edY"?"y":"t"]=t.value;renderFile();return}
   if(t.id==="eaCat"){$("eaTypes").innerHTML=typesFor(t.value).map(v=>`<option value="${esc(v)}">`).join("");return}
   const c=t.closest(".cal input");if(c&&c.value){const [y,m,d]=c.value.split("-");$(c.dataset.for).value=`${y}/${m}/${d}`}});
@@ -1435,6 +1441,12 @@ $("viewFile").addEventListener("click",async e=>{const b=e.target.closest("butto
   if(b.id==="edNewL"){if(!cur.fields.some(f=>f.k==="emp_name")){cur=TYPES[0];for(const t of tabs.children)t.setAttribute("aria-selected",t.dataset.id===cur.id)}
     showView("new");vals[cur.id]=vals[cur.id]||{};pickStaff(x);window.scrollTo({top:0});return}
   if(b.id==="edPrint"){edPrint();return}
+  if(b.id==="edCard"){edCardOpen=!edCardOpen;renderFile();return}
+  if(b.dataset.cdel){if(!await devAsk("حذف بطاقة الموظف بيد المطور فقط. اكتب رمز المطور:"))return;
+    if(b.dataset.sure!=="1"){b.dataset.sure="1";b.textContent="متأكدة؟ اضغطي مرة ثانية";setTimeout(()=>{if(b.isConnected){b.dataset.sure="";b.textContent="حذف البطاقة"}},4000);return}
+    const i=+b.dataset.cdel,xx=staff[i];if(!xx)return;const ids=[xx.ff,xx.fb].filter(a=>a&&ID.test(a));
+    staff=staff.map((y,j)=>{if(j!==i)return y;const{ff,fb,...rest}=y;return xx.c?{...rest,noc:true}:rest});await staffSave();
+    for(const a of ids)assetsNs&&assetsNs.delete(a).catch(()=>{});renderFile();return}
   if(b.id==="edRead"){showView("read");return}
   if(b.dataset.et){edTab=b.dataset.et;renderFile();return}
   if(b.id==="edAddBtn"){edAddOpen=!edAddOpen;edEdit=null;renderFile();if(edAddOpen)$("eaType").focus();return}
