@@ -316,7 +316,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
     <input id="stT" placeholder="العنوان الوظيفي (اختياري)" aria-label="العنوان الوظيفي">
     <button type="button" class="go" id="stAdd" style="margin:0">+ إضافة</button>
   </div>
-  <div class="filters"><input id="stQ" type="search" placeholder="ابحثي بالقائمة" aria-label="بحث بالموظفين"></div>
+  <div class="filters"><input id="stQ" type="search" placeholder="ابحثي بالقائمة" aria-label="بحث بالموظفين" autocomplete="off" name="stsearch_nofill" autocorrect="off" autocapitalize="off" spellcheck="false"></div>
   <p class="hint" id="stNote">العنوان الوظيفي اللي تكتبينه هنا يتعبّى لحاله بالكتاب من تختارين الاسم.</p>
   <div id="stList" class="stlist"></div>
   <p class="hint" id="whereNote" hidden style="margin-top:14px"></p>
@@ -333,7 +333,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=4;
+const APPVER=5;
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -2112,7 +2112,7 @@ document.addEventListener("click",async e=>{const b=e.target.closest("#viewWork 
     const csv="﻿"+["التاريخ,الوقت,الموظفة,العملية,التفاصيل",...L.map(l=>[dKey(l.t),tHM(l.t),nm(l.u),l.a,l.d].map(q).join(","))].join("\r\n");
     await deliver(new Blob([csv],{type:"text/csv"}),`سجل_العمل_${wkMonth}.csv`,$("wkMsg"))}});
 
-refreshOrgs();closeStale();showLock();
+refreshOrgs();closeStale();showLock();if($("stQ"))$("stQ").value="";
 if($("verTag"))$("verTag").textContent="نسخة "+APPVER;
 fetch("/api/appver").then(r=>r.json()).then(j=>{window.__updUrl=j.url||"";if(j.url){fetch("/api/update",{method:"POST"}).then(r=>r.json()).then(u=>{if(u&&u.updated)location.reload()}).catch(()=>{})}}).catch(()=>{});
 (async()=>{let db=null;if(window.claude)db=await claude.use("db").catch(()=>null);startArch(wrapArch(db?dbArch(db):localArch()));startStaff(db);edStart(db);edStore=wrapEd(edStore);if(window.claude){assetsNs=await claude.use("assets").catch(()=>null);edRefresh()}})();
