@@ -333,7 +333,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=8;
+const APPVER=9;
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -1329,7 +1329,7 @@ function openFile(x){edEmp=x.n;edTab="life";edF={q:"",y:"",t:""};edAddOpen=false
   for(const b of $("views").children)b.setAttribute("aria-pressed",b.dataset.view==="staff");renderFile();window.scrollTo({top:0})}
 function curEmp(){return staff.find(s=>s.n===edEmp)||{n:edEmp,g:"m",t:""}}
 function renderFile(){
-  const x=curEmp(),locked=!!pinHash()&&!edUnlocked;
+  const x=curEmp(),locked=false;
   const all=edItems(x,true),pub=all.filter(i=>i.cat!=="forms"||!locked);
   const [st,stc]=edStatus(x,all.filter(i=>i.cat!=="forms"));
   const docs=all.filter(i=>i.src==="doc");
@@ -1361,7 +1361,6 @@ function edBody(x,all,locked){
   else if(edTab!=="all")list=list.filter(i=>i.cat===edTab);
   list=edFilter(list);
   let pinBox="";
-  if(edTab==="forms")pinBox=`<details class="sig" style="margin-bottom:10px"><summary>${pinHash()?"تغيير رمز القفل أو إلغاؤه":"⚠ ماكو رمز قفل للاستمارات — اضغطي حتى تحطين واحد"}</summary><div class="row"><input id="pinNew" type="password" inputmode="numeric" placeholder="الرمز الجديد (4 أرقام أو أكثر)" aria-label="الرمز الجديد"><input id="pinNew2" type="password" inputmode="numeric" placeholder="أعيدي الرمز" aria-label="تأكيد الرمز"></div><div class="row" style="margin-top:8px"><button type="button" class="ghost" id="pinSet">حفظ الرمز</button>${pinHash()?`<button type="button" class="ghost danger" id="pinOff">إلغاء القفل</button>`:""}</div><p class="hint" style="margin-top:8px">القفل يخفي الاستمارات من الشاشة والطباعة. الملفات نفسها تبقى على اللابتوب، فاللابتوب نفسه لازم يكون عليه رمز دخول للويندوز.</p><div class="msg" id="pinMsg"></div></details>`;
   if(!list.length)return pinBox+`<div class="empty">${edTab==="gen"?"ماكو كتب صادرة من المولّد بهذا الاسم.":"ماكو وثائق هنا بعد. اضغطي «+ إضافة وثيقة» وارفعي صورة الكتاب أو ملف (PDF)."}</div>`;
   if(edTab==="life")return`<div class="tl">${list.map(i=>`<div class="tli${i.src==="gen"?" gen":""}"><b>${esc(i.type)}</b> <span class="meta">— ${esc(dShow(i.date))}${i.num?(i.num==="بلا"?" · بلا عدد":` · عدد ${esc(i.num)}`):""}${i.from?` · ${esc(i.from)}`:""}${i.src==="gen"?" · صادر من المولّد (غير موقّع)":""}${i.by?` · ✍ ${esc(i.by)}`:""}</span>${i.note||i.sum?`<div class="meta">${esc(i.note||i.sum)}</div>`:""}
     <div>${i.src==="doc"?`<button type="button" class="ghost" data-ev="${i.id}">فتح</button>`:`<button type="button" class="ghost" data-eg="${i.id}">عرض بالأرشيف</button>`}</div></div>`).join("")}</div>`;
@@ -1411,7 +1410,7 @@ $("viewer").addEventListener("click",async e=>{if(e.target.id==="vClose"||e.targ
   const d=edDocs.find(z=>z.id===b.dataset.doc);if(!d)return;const i=+b.dataset.vdel,p=d.pages[i];
   const {id,...rest}=d;await edStore.save(d.id,{...rest,pages:d.pages.filter((_,j)=>j!==i),updatedAt:Date.now()});if(p&&assetsNs)assetsNs.delete(p.id).catch(()=>{});edView(d.id)});
 document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("viewer").hidden)edClose()});
-function edPrint(){const x=curEmp(),locked=!!pinHash()&&!edUnlocked;
+function edPrint(){const x=curEmp(),locked=false;
   const docs=edItems(x,!locked).filter(i=>i.src==="doc").reverse();
   const pa=$("printArea");
   pa.innerHTML=`<div class="pp" dir="rtl"><h1 style="text-align:center;margin:0 0 4px">إضبارة الموظف</h1><h2 style="text-align:center;margin:0">${esc(x.n)}</h2><p style="text-align:center">${esc(x.t||"")} — مركز الرافدين النموذجي للرعاية الصحية الأولية</p>
