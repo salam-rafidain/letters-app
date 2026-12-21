@@ -2,7 +2,127 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<script src="/shim.js"></script>
+<script>/* Offline bridge: gives the page the same claude.use("db" | "downloads" | "assets")
+   it uses online, but backed by the local server, which keeps everything in files. */
+(function () {
+  function xhr(method, url, body) {
+    var r = new XMLHttpRequest();
+    r.open(method, url, false);
+    if (body !== undefined) r.setRequestHeader("Content-Type", "application/json");
+    r.send(body === undefined ? null : JSON.stringify(body));
+    if (r.status >= 400) throw new Error(r.responseText || ("HTTP " + r.status));
+    return r.responseText ? JSON.parse(r.responseText) : null;
+  }
+
+  /* 1. page settings kept in localStorage (logo, frame, signature...) mirror to disk */
+  try {
+    var saved = xhr("GET", "/api/ls") || {};
+    Object.keys(saved).forEach(function (k) { localStorage.setItem(k, saved[k]); });
+    var set = Storage.prototype.setItem, rem = Storage.prototype.removeItem;
+    Storage.prototype.setItem = function (k, v) {
+      set.call(this, k, v);
+      if (this === localStorage && /^letters_/.test(k)) fetch("/api/ls", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k: k, v: String(v) }) });
+    };
+    Storage.prototype.removeItem = function (k) {
+      rem.call(this, k);
+      if (this === localStorage && /^letters_/.test(k)) fetch("/api/ls", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k: k, v: null }) });
+    };
+  } catch (e) { console.error(e); }
+
+  /* 2. document store */
+  var docs = xhr("GET", "/api/db") || {};
+  var listeners = [], queue = Promise.resolve();
+  function sync(){
+    if(document.hidden||document.activeElement?.matches('input,select,textarea,[contenteditable=true]')||document.querySelector('#eaSave'))return;
+    queue=queue.then(async()=>{
+      const res=await fetch('/api/db',{cache:'no-store'});
+      if(!res.ok)throw Error();
+      const fresh=await res.json();
+      if(JSON.stringify(fresh)!==JSON.stringify(docs)){docs=fresh;notify()}
+    }).catch(()=>console.warn("تعذّر تحديث الأرشيف"));
+  }
+  window.addEventListener("focus",sync);
+  window.addEventListener("storage",e=>{if(e.key==="suite23-refresh")sync()});
+  setInterval(()=>{if(!document.activeElement?.matches("input,textarea,select,[contenteditable=true]"))sync()},5000);
+
+  function snap(path) {
+    var d = docs[path];
+    return { id: path.split("/").pop(), exists: !!d, data: function () { return d ? JSON.parse(JSON.stringify(d)) : undefined; }, metadata: { fromCache: false, hasPendingWrites: false } };
+  }
+  function notify() { listeners.forEach(function (l) { try { l(); } catch (e) { console.error(e); } }); }
+  function write(path,data){
+    const task=queue.then(()=>writeOne(path,data));
+    queue=task.catch(()=>{});return task;
+  }
+  async function writeOne(path, data) {
+    if(navigator.locks)return navigator.locks.request('suite-db',()=>commit(path,data));
+    return commit(path,data);
+  }
+  async function commit(path,data){
+    const res=await fetch('/api/db',{cache:'no-store'});
+    if(!res.ok)throw Error("تعذّر فحص السجل");
+    const fresh=await res.json();
+    if(JSON.stringify(fresh[path])!==JSON.stringify(docs[path])){
+      docs=fresh;notify();alert("تغيّر السجل في نافذة أخرى. راجع التعديل وأعد الحفظ.");throw Error("conflict");
+    }
+    docs=fresh;
+    return fetch("/api/db", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: path, data: data }) })
+      .then(function (r) { if (!r.ok) throw { code: "unavailable", message: "save failed" }; if (data === null) delete docs[path]; else docs[path] = data; notify(); try{localStorage.setItem("suite23-refresh",newId())}catch(e){} });
+  }
+  function newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+  function docRef(path) {
+    return {
+      id: path.split("/").pop(), path: path,
+      get: function () { return Promise.resolve(snap(path)); },
+      set: function (d) { return write(path, JSON.parse(JSON.stringify(d))); },
+      update: function (p) { if (!docs[path]) return Promise.reject({ code: "invalid_argument" }); return write(path, Object.assign({}, docs[path], JSON.parse(JSON.stringify(p)))); },
+      delete: function () { return write(path, null); },
+      onSnapshot: function (next) { var l = function () { next(snap(path)); }; listeners.push(l); setTimeout(l, 0); return function () { listeners = listeners.filter(function (x) { return x !== l; }); }; }
+    };
+  }
+  function query(col, ord, dir, lim) {
+    function rows() {
+      var pre = col + "/";
+      var list = Object.keys(docs).filter(function (p) { return p.indexOf(pre) === 0 && p.slice(pre.length).indexOf("/") < 0; }).map(snap);
+      if (ord) list.sort(function (a, b) { var x = a.data()[ord], y = b.data()[ord]; return (x > y ? 1 : x < y ? -1 : 0) * (dir === "desc" ? -1 : 1); });
+      if (lim) list = list.slice(0, lim);
+      return { docs: list, size: list.length, empty: !list.length, metadata: { fromCache: false, hasPendingWrites: false }, docChanges: function () { return []; } };
+    }
+    return {
+      orderBy: function (f, d) { return query(col, f, d, lim); },
+      limit: function (n) { return query(col, ord, dir, n); },
+      where: function () { return query(col, ord, dir, lim); },
+      get: function () { return Promise.resolve(rows()); },
+      onSnapshot: function (next) { var l = function () { next(rows()); }; listeners.push(l); setTimeout(l, 0); return function () { listeners = listeners.filter(function (x) { return x !== l; }); }; },
+      doc: function (id) { return docRef(col + "/" + (id || newId())); },
+      add: function (d) { var r = docRef(col + "/" + newId()); return r.set(d).then(function () { return r; }); },
+      path: col
+    };
+  }
+  var db = { doc: docRef, collection: function (c) { return query(c); } };
+
+  /* 3. saving files (Word, CSV) into the documents folder */
+  var downloads = {
+    save: function (req) {
+      var blob = req.data instanceof Blob ? req.data : new Blob([req.data]);
+      return fetch("/api/save?name=" + encodeURIComponent(req.filename) + (req.emp ? "&emp=" + encodeURIComponent(req.emp) : ""), { method: "POST", headers:req.front?{"X-Letter-Open":"front"}:{}, body: blob })
+        .then(function (r) { if (!r.ok) throw { code: "unavailable", message: "save failed" }; return { status: "saved" }; });
+    }
+  };
+
+  /* 4. uploaded images (ID cards) */
+  var assets = {
+    upload: function (blob) {
+      return fetch("/api/asset", { method: "POST", body: blob }).then(function (r) { if (!r.ok) throw new Error("upload failed"); return r.json(); });
+    },
+    delete: function (id) { return fetch("/api/asset?id=" + encodeURIComponent(id), { method: "DELETE" }); },
+    list: function () { return Promise.resolve({ assets: [], usage: {} }); }
+  };
+
+  var caps = { db: db, downloads: downloads, assets: assets };
+  window.claude = { use: function (n) { return Promise.resolve(caps[n] || null); } };
+})();
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>مولّد الكتب الرسمية</title>
 <style>
@@ -280,28 +400,35 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
  #big16{width:100vw;height:100dvh;max-width:none;max-height:none;border:0;background:#e9eef4;padding:12px}
  #big16 .paper{max-width:none;width:min(100%,990px);padding:8.4% 11.9% 5.2%}
  #big16 article{max-width:990px;margin:auto}#big16>button{position:sticky;top:0;z-index:5;background:white}
- #badge16:not([hidden]){background:#eef6fa;border-radius:10px;padding:8px;margin:6px 0;font-size:14px}
+ 
  </style>
-</head>
+<style>[data-view="staff"],#viewStaff{display:none!important}[data-view="read"],#viewRead{display:none!important}[data-view="file"],#viewFile{display:none!important}</style></head>
 <body>
 <header>
   <h1>مولّد الكتب الرسمية</h1>
-  <p>مركز الرافدين النموذجي للرعاية الصحية الأولية — املئي الحقول، الكتاب يتحدّث بالجهة الثانية، وبعدها نزّليه ملف Word</p>
+<p>اختَر نوع الكتاب واسم الموظف. تُحفظ نسخة في الأرشيف عند الإصدار.</p>
   <div id="meChip" hidden></div>
-  <div id="verTag" style="font-size:12px;opacity:.55;margin-top:6px"></div>
+  <div id="state24" style="font-size:13px;margin:6px">دليل الموظفين المحلي</div><div id="verTag" style="font-size:12px;opacity:.55;margin-top:6px"></div>
 </header>
-<div class="views" id="views">
+<div class="views" id="views" aria-label="أقسام البرنامج">
   <button type="button" data-view="new" aria-pressed="true">كتاب جديد</button>
-  <button type="button" data-view="arch" aria-pressed="false">الأرشيف <span id="archCount"></span></button>
-  <button type="button" data-view="staff" aria-pressed="false">الموظفين <span id="staffCount"></span></button>
+  <button type="button" data-view="arch" aria-pressed="false">الكتب الصادرة <span id="archCount"></span></button>
+  <button type="button" data-view="staff" aria-pressed="false">أضابير الموظفين <span id="staffCount"></span></button>
   <button type="button" data-view="read" aria-pressed="false">📷 قراءة الكتب</button>
   <button type="button" data-view="work" aria-pressed="false" id="vWork" hidden>📊 سجل العمل</button>
-  <button type="button" data-view="help" aria-pressed="false">⚙ الإعدادات والدليل</button>
+  <button type="button" data-view="help" aria-pressed="false">الإعدادات</button>
 </div>
-<div id="viewNew">
+<dialog id="person24" style="border:none;border-radius:15px;padding:24px;width:min(90%,420px);color:#154740"><h2>إضافة موظف للدليل المشترك</h2>
+  <p>سيظهر في الأرشيف والعلاوات دون إضافة حركة مالية.</p>
+  <label>الاسم الكامل<input id="name24" maxlength="150" autocomplete="off"></label>
+  <label>العنوان الوظيفي<input id="job24" maxlength="120"></label>
+  <label>الرقم الوظيفي (اختياري)<input id="code24" maxlength="32"></label><label>الجنس<select id="gender24"><option value="m">ذكر</option><option value="f">أنثى</option></select></label>
+  <p id="error24" role="alert" style="color:#ad3100"></p>
+  <button type="button" id="save24" class="go">إضافة الموظف</button> <button type="button" id="cancel24" class="ghost">إلغاء</button></dialog>
+  <div id="viewNew">
 <div class="tools16">
  <input type="search" id="find16" placeholder="بحث بنوع الكتاب" aria-label="بحث بنوع الكتاب">
- <button id="pin16" class="ghost"></button><select id="recent16" aria-label="آخر أعمالي"></select>
+ <button type="button" id="add24" class="ghost">+ موظف جديد</button><button id="pin16"  class="ghost"></button><select id="recent16" aria-label="آخر أعمالي"></select>
  <button id="undo16" class="ghost">↶ تراجع</button><button id="zoom16" class="ghost">تكبير المعاينة</button>
  <details><summary>عبارات محفوظة</summary><div class="tools16"><select id="phrase16"></select><button class="ghost" id="insert16">إدراج</button><button class="ghost" id="add16">إضافة</button><button class="ghost" id="del16">حذف عبارتي</button></div><small>اختاري حقل نص ثم أدرجي العبارة، أو أضيفيها لنهاية المتن بعد تعبئة البيانات.</small></details>
  </div><dialog id="big16"><button class="ghost" onclick="this.parentElement.close()">إغلاق ×</button><article></article></dialog>
@@ -332,7 +459,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 </section>
 <section id="viewStaff" class="arch" hidden>
   <div class="addst">
-    <input id="stName" placeholder="الاسم الكامل" aria-label="الاسم">
+    <input id="stCode24" maxlength="32" placeholder="الرقم الوظيفي (اختياري)" aria-label="الرقم الوظيفي"><input id="stName" placeholder="الاسم الكامل" aria-label="الاسم">
     <select id="stG" aria-label="الجنس"><option value="m">ذكر</option><option value="f">أنثى</option></select>
     <input id="stT" placeholder="العنوان الوظيفي (اختياري)" aria-label="العنوان الوظيفي">
     <button type="button" class="go" id="stAdd" style="margin:0">+ إضافة</button>
@@ -354,7 +481,7 @@ table.wk{width:100%;border-collapse:collapse;background:var(--panel);font-size:1
 <script src="/docx.js"></script>
 <script>
 {
-const APPVER=19;
+const APPVER=32;const allowed23=["new", "arch", "help", "work"];
 const MANAGER_TITLE="مدير مركز الرافدين النموذجي للرعاية الصحية الأولية";
 const HEAD=["وزارة الصحة","دائرة صحة نينوى","قطاع الرعاية الصحية الأولية الأيمن","مركز الرافدين النموذجي للرعاية الصحية الأولية"];
 const DAYS=["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
@@ -400,7 +527,7 @@ const TK_ITEMS=[
  ["mail","لاستلام البريد الرسمي وتسليمه"],
  ["rev","لتسليم الإيرادات"],
  ["rep","لتسليم التقارير الإحصائية الشهرية"]];
-const TYPES=[
+const courseName=d=>/^(?:ال)?دورة(?:\s|$)/.test(f(d.course).trim())?f(d.course).trim():"دورة "+f(d.course); const TYPES=[
  {id:"ilgha",name:"إلغاء غياب",file:"إلغاء_غياب",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن / وحدة الغيابات"},
    {sec:"الموظف"},
@@ -424,7 +551,7 @@ const TYPES=[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P("م / طلب إلغاء غياب",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`نرفق لكم ربطاً طلب إلغاء غياب ${g("الموظف","الموظفة")} / ${f(d.emp_name)} (${f(d.emp_title)}) ${g("الذي يروم","التي تروم")} فيه إلغاء ${g("غيابه","غيابها")} لمدة (${daysTxt(d.days)}) ${period(d)} الذي جاء في كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)} يرجى اعتباره إجازة اعتيادية ${g("كونه لم يستطع","كونها لم تستطع")} الحضور ${d.reason==="list"?"للأسباب التالية:":g("لظروفه الخاصة.","لظروفها الخاصة.")}`,{s:13,before:6,after:d.reason==="list"?2:4,key:"body"}),
+   P(`نرفق لكم ربطاً طلب إلغاء غياب ${f(d.emp_title)} (${f(d.emp_name)}) ${g("الذي يروم","التي تروم")} فيه إلغاء ${g("غيابه","غيابها")} لمدة (${daysTxt(d.days)}) ${period(d)} الذي جاء في كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)}. يرجى اعتباره إجازة اعتيادية ${g("كونه لم يستطع","كونها لم تستطع")} الحضور ${d.reason==="list"?"للأسباب التالية:":g("لظروفه الخاصة.","لظروفها الخاصة.")}`,{s:13,before:6,after:d.reason==="list"?2:4,key:"body"}),
    ...(d.reason==="list"?(rs.length?rs:[EMPTY]).map((r,i)=>P(`${i+1}- ${r}`,{s:13})):[]),
    P(`للنظر في ${g("طلبه","طلبها")} مع التقدير.`,{s:13,before:6,key:"close"}),
    P("المرفقات:",{b:1,s:12,before:6,key:"attL"}),
@@ -450,7 +577,7 @@ const TYPES=[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P("م / انفكاك",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} الصادر بتاريخ ${f(d.ref_date)} ${g("انفك","انفكت")} ${f(d.emp_title)} (${f(d.emp_name)}) يوم ${f(d.day_name)} بتاريخ ${f(d.infekak_date)} ${d.time==="am"?"ق.ظ":"ب.ظ"} ${tail}.`,{s:13,before:6,after:6,key:"body"}),
+   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)} ${g("انفك","انفكت")} ${f(d.emp_title)} (${f(d.emp_name)}) يوم ${f(d.day_name)} بتاريخ ${f(d.infekak_date)} ${d.time==="am"?"ق.ظ":"ب.ظ"} ${tail}.`,{s:13,before:6,after:6,key:"body"}),
    ...footer(d)]}},
  {id:"mubashara",name:"مباشرة",file:"مباشرة",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن"},
@@ -468,14 +595,14 @@ const TYPES=[
    {k:"time",l:"وقت المباشرة",v:"am",segf:[["am","ق.ظ (قبل الظهر)"],["pm","ب.ظ (بعد الظهر)"]]},
    ...signer],
   build:d=>{const g=(m,fm)=>d.gender==="f"?fm:m;
-   const why={naql:`المتضمن نقل ${g("خدماته","خدماتها")} إلى مركزنا`,tanseeb:`المتضمن ${g("تنسيبه","تنسيبها")} للعمل في مركزنا`,taeen:`المتضمن ${g("تعيينه","تعيينها")} لأول مرة`,ijaza:`المتضمن منح ${g("الموظف","الموظفة")} إجازة ${f(d.leave_type)}`}[d.why||"naql"];
-   const from=(d.why==="naql"||d.why==="tanseeb")?` ${g("القادم","القادمة")} من ${f(d.from_center)}`:"";
+   const transferred=(d.why||"naql")==="naql"; const why={naql:`المتضمن نقل خدمات ${f(d.emp_title)} (${f(d.emp_name)})${String(d.from_center||"").trim()?` من ${f(d.from_center)}`:""} إلى مركزنا`,tanseeb:`المتضمن ${g("تنسيبه","تنسيبها")} للعمل في مركزنا`,taeen:`المتضمن ${g("تعيينه","تعيينها")} لأول مرة`,ijaza:`المتضمن منح ${g("الموظف","الموظفة")} إجازة ${f(d.leave_type)}`}[d.why||"naql"];
+   const from=d.why==="tanseeb"?` ${g("القادم","القادمة")} من ${f(d.from_center)}`:"";
    const after=d.why==="ijaza"?` بعد انتهاء ${g("إجازته","إجازتها")}`:"";
    return[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P("م / مباشرة",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)} ${why}، ${g("باشر","باشرت")} ${f(d.emp_title)} (${f(d.emp_name)})${from} بالدوام الرسمي في مركزنا${after} يوم ${f(d.day_name)} بتاريخ ${f(d.m_date)} ${d.time==="pm"?"ب.ظ":"ق.ظ"}.`,{s:13,before:6,after:4,key:"body"}),
+   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)} ${why}${transferred?`. فقد ${g("باشر المومأ إليه","باشرت المومأ إليها")} بالدوام الرسمي في مركزنا`:`، ${g("باشر","باشرت")} ${f(d.emp_title)} (${f(d.emp_name)})${from} بالدوام الرسمي في مركزنا${after} يوم ${f(d.day_name)}`} بتاريخ ${f(d.m_date)} ${d.time==="pm"?"ب.ظ":"ق.ظ"}.`,{s:13,before:6,after:4,key:"body"}),
    ...footer(d)]}},
  {id:"course_out",name:"انفكاك لدورة",file:"انفكاك_لدورة",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن / وحدة التدريب"},
@@ -499,7 +626,7 @@ const TYPES=[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P("م / انفكاك لدورة",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)}، ${g("انفك","انفكت")} ${f(d.emp_title)} (${f(d.emp_name)}) من مركزنا يوم ${f(d.day_name)} بتاريخ ${f(d.o_date)} ${d.time==="am"?"ق.ظ":"ب.ظ"} للمشاركة في ${f(d.course)} المقامة في ${f(d.place)} للفترة من ${f(d.c_from)} ولغاية ${f(d.c_to)}.`,{s:13,before:6,after:4,key:"body"}),
+   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)}، ${g("انفك","انفكت")} ${f(d.emp_title)} (${f(d.emp_name)}) من مركزنا يوم ${f(d.day_name)} بتاريخ ${f(d.o_date)} ${d.time==="am"?"ق.ظ":"ب.ظ"} للمشاركة في ${courseName(d)} المقامة في ${f(d.place)} للفترة من ${f(d.c_from)} ولغاية ${f(d.c_to)}.`,{s:13,before:6,after:4,key:"body"}),
    ...footer(d)]}},
  {id:"course_in",name:"مباشرة بعد الدورة",file:"مباشرة_بعد_الدورة",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن / وحدة التدريب"},
@@ -518,14 +645,14 @@ const TYPES=[
    {k:"m_date",l:"تاريخ المباشرة",req:1,half:1,date:1,dayk:"day_name"},
    {k:"day_name",l:"يوم المباشرة",half:1,sel:DAYS,v:"الأحد"},
    {k:"time",l:"وقت المباشرة",v:"am",segf:[["am","ق.ظ (قبل الظهر)"],["pm","ب.ظ (بعد الظهر)"]]},
-   {k:"cert",l:"المرفقات",v:"yes",segf:[["yes","نسخة من شهادة المشاركة"],["no","بدون مرفقات"]]},
+   {k:"cert",l:"المرفقات (اختياري)",v:"no",segf:[["yes","نسخة من شهادة المشاركة"],["no","بدون مرفقات"]]},
    ...signer],
   build:d=>{const g=(m,fm)=>d.gender==="f"?fm:m;return[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P("م / مباشرة بعد الدورة",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)}، ${g("باشر","باشرت")} ${f(d.emp_title)} (${f(d.emp_name)}) بالدوام الرسمي في مركزنا يوم ${f(d.day_name)} بتاريخ ${f(d.m_date)} ${d.time==="pm"?"ب.ظ":"ق.ظ"} بعد ${g("انتهائه","انتهائها")} من ${f(d.course)} المقامة في ${f(d.place)} للفترة من ${f(d.c_from)} ولغاية ${f(d.c_to)}.`,{s:13,before:6,after:4,key:"body"}),
-   ...(d.cert==="no"?[]:[P("المرفقات:",{b:1,s:12,before:6,key:"attL"}),P("نسخة من شهادة المشاركة",{s:12,key:"att"})]),
+   P(`إشارة إلى كتابكم المرقم ${f(d.ref_num)} بتاريخ ${f(d.ref_date)}، ${g("باشر","باشرت")} ${f(d.emp_title)} (${f(d.emp_name)}) بالدوام الرسمي في مركزنا يوم ${f(d.day_name)} بتاريخ ${f(d.m_date)} ${d.time==="pm"?"ب.ظ":"ق.ظ"} بعد ${g("انتهائه","انتهائها")} من ${courseName(d)} المقامة في ${f(d.place)} للفترة من ${f(d.c_from)} ولغاية ${f(d.c_to)}.`,{s:13,before:6,after:4,key:"body"}),
+   ...(d.cert!=="yes"?[]:[P("المرفقات:",{b:1,s:12,before:6,key:"attL"}),P("نسخة من شهادة المشاركة",{s:12,key:"att"})]),
    ...footer(d)]}},
  {id:"takhweel",name:"تخويل",file:"تخويل",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (الجهة المطلوب مراجعتها)",req:1,ph:"قطاع الرعاية الصحية الأولية الأيمن / شعبة الصيدلة"},
@@ -558,7 +685,7 @@ const TYPES=[
    {k:"goal",l:"غرض الترشيح",v:"course",segf:[["course","دورة تدريبية"],["lajna","عضوية لجنة"],["study","دراسة"]]},
    {k:"course",l:"الخصوص (اسم الدورة / اللجنة / الدراسة)",req:1,ph:"الامراض الحيوانية المنشأ"},
    {sec:"المرشحين"},
-   {rows:"noms",cols:[["n","الاسم",1],["t","العنوان الوظيفي"],["r","الصفة (اختياري)"]],add:"+ إضافة مرشح"},
+   {rows:"noms",cols:[["n","الاسم",1],["t","العنوان الوظيفي"]],add:"+ إضافة مرشح"},
    ...signer],
   check:d=>(d.noms||[]).some(r=>String(r.n||"").trim())?[]:["مرشح واحد على الأقل"],
   build:d=>{const rs=(d.noms||[]).filter(r=>String(r.n||"").trim());
@@ -568,7 +695,7 @@ const TYPES=[
    P("م / ترشيح",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
    P(`إشارة إلى كتابكم ذي العدد (${f(d.ref_num)}) في ${f(d.ref_date)} نرشح لكم ${f(d.who)} من مركزنا ${purpose}.`,{s:13,before:6,after:8,key:"body"}),
-   {cols:[(rs.length?rs:[{n:EMPTY}]).map(r=>P(String(r.n).trim(),{s:13,after:6})),(rs.length?rs:[{t:EMPTY}]).map(r=>P(`${String(r.t||"").trim()}${String(r.r||"").trim()?` (${String(r.r).trim()})`:""}`,{s:13,after:6}))],w:.55},
+   {table:{head:["الاسم","العنوان الوظيفي"],size:30,w:[55,45],rows:(rs.length?rs:[{n:EMPTY}]).map(r=>[String(r.n).trim(),String(r.t||"").trim()])}},
    ...footer(d)]}},
  {id:"istimrar",name:"طلب استمرارية",file:"طلب_استمرارية",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن / الشعبة الإدارية"},
@@ -577,14 +704,14 @@ const TYPES=[
    {k:"emp_name",l:"اسم الموظف",req:1,staff:1},
    {k:"emp_title",l:"الرتبة / العنوان الوظيفي",req:1},
    {sec:"الطلب"},
-   {k:"purpose",l:"لغرض",req:1,ph:"كفالة الطالبة (امنة عبد الغفور حسين)"},
+   {k:"purpose",l:"لغرض",req:1,ph:"كفالة الطالبة (الاسم الكامل)"},
    {k:"addr",l:"معنون إلى",req:1,ph:"جامعة الموصل / كلية تربية بنات"},
    ...signer],
   build:d=>{const g=(m,fm)=>d.gender==="f"?fm:m;return[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P("م / طلب استمرارية",{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`نرفق لكم طياً طلب ${f(d.emp_title)} (${f(d.emp_name)}) ${g("الذي يروم","التي تروم")} فيه بكتاب استمرارية بالدوام لغرض ${f(d.purpose)} معنوناً إلى (${f(d.addr)}) علماً ${g("أنه مستمر","أنها مستمرة")} بالدوام.`,{s:13,before:6,after:4,key:"body"}),
+   P(`نرفق لكم طياً طلب ${f(d.emp_title)} (${f(d.emp_name)}) ${g("الذي يروم","التي تروم")} فيه ${g("تزويده","تزويدها")} بكتاب استمرارية بالدوام لغرض ${f(d.purpose)} معنوناً إلى (${f(d.addr)}) علماً ${g("أنه مستمر","أنها مستمرة")} بالدوام الرسمي في مركزنا في الوقت الحالي.`,{s:13,before:6,after:4,key:"body"}),
    ...footer(d)]}},
  {id:"talab",name:"طلب موظف",file:"طلب",copies:["الحفظ"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن"},
@@ -596,7 +723,7 @@ const TYPES=[
    {sec:"الطلب"},
    {k:"purpose",l:"يروم فيه",v:"tansib",segf:[["tansib","تنسيب"],["naql","نقل"],["changedest","تغيير جهة النقل"],["istim","استمرارية"],["other","أخرى"]]},
    {k:"istim",l:"الاستمرارية لغرض",v:"hawiya",when:["purpose","istim"],segf:[["hawiya","تجديد الهوية الوزارية"],["kafala","كفالة"],["iother","غرض ثاني"]]},
-   {k:"kafeel",l:"كفالة منو؟",req:1,when:["purpose","istim"],when2:["istim","kafala"],ph:"ابنه (محمد علي حسن) / زوجته / شخص معيّن"},
+   {k:"kafeel",l:"كفالة منو؟",req:1,when:["purpose","istim"],when2:["istim","kafala"],ph:"ابنه (الاسم الكامل) / زوجته / شخص معيّن"},
    {k:"istim_other",l:"اكتبي الغرض",req:1,when:["purpose","istim"],when2:["istim","iother"],ph:"تقديمه إلى مصرف الرافدين"},
    {k:"dest",l:"إلى (الجهة) — اختياري",when:["purpose","tansib"],ph:"مستشفى السلام"},
    {k:"dest2",l:"إلى (الجهة) — اختياري",when:["purpose","naql"],ph:"قطاع الرعاية الصحية الأولية الأيسر"},
@@ -654,7 +781,7 @@ const TYPES=[
    {k:"prev_date",l:"تاريخ التحري السابق",half:1,date:1,when:["result","prev"],req:1},
    {k:"prev_ref",l:"حسب الكتاب المرقم",half:1,when:["result","prev"]},
    {k:"nf_reason",l:"السبب",when:["result","nf"],v:"كون الرقم المرسل من شركة كورك ولم نتمكن من العثور عليه من خلال برنامج الزائر الصحي"},
-   {list:"team",l:"فريق التحري",ph:"د. عمار احمد يونس",add:"+ إضافة عضو",when:["result","done"]},
+   {list:"team",l:"فريق التحري",ph:"اسم عضو الفريق",add:"+ إضافة عضو",when:["result","done"]},
    ...signer],
   build:d=>{const g=(m,fm)=>d.gender==="f"?fm:m;const r=d.result||"done";const pt=`${g("المريض","المريضة")} (${f(d.patient)})`;
    const team=clean(d.team);
@@ -667,8 +794,8 @@ const TYPES=[
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
    P(`إشارة إلى كتاب ${f(d.src)} ذي العدد ${f(d.ref_num)} والصادر بتاريخ ${f(d.ref_date)}`,{s:13,before:6,key:"ref"}),
    P(body,{s:13,before:4,after:4,key:"body"}),
-   ...(r==="done"&&team.length?[P("فريق التحري",{b:1,s:13,before:6,key:"teamL"}),...team.map(t=>P(t,{s:13}))]:[]),
-   ...footer(d)]}},
+   ...(r==="done"&&team.length?[P("فريق التحري",{b:1,before:4,key:"teamL"}),...team.map(t=>P(t))]:[]),
+   ...footer(d).slice(1)].map(p=>p.t?{...p,s:16,before:Math.min(p.before,3),after:0,compact:true}:p)}},
  {id:"iradat",name:"تسليم إيرادات",file:"تسليم_إيرادات",copies:["الحفظ / الصادرة"],fields:[...common,
    {k:"to",l:"إلى (جهة الإرسال)",v:"قطاع الرعاية الصحية الأولية الأيمن / الشعبة الإدارية / وحدة الحسابات"},
    {sec:"الإيرادات"},
@@ -685,7 +812,7 @@ const TYPES=[
    P(`إلى / ${f(d.to)}`,{b:1,s:13,before:4,key:"to"}),
    P(`م / تسليم إيرادات شهر ${f(d.month)} ${f(d.year)}`,{b:1,s:14,a:"c",before:6,after:4,key:"subj"}),
    P("تحية طيبة ..",{s:13,before:4,key:"greet"}),
-   P(`نرسل لكم إيرادات مركزنا الصحي لشهر ${f(d.month)} ${f(d.year)} البالغ (${words?words+" دينار":f("")})، (${num?Number(num).toLocaleString("en-US"):f("")}) إلى حسابات القطاع الأيمن بوصل أصولي وجلبه لحسابات المركز.`,{s:13,before:6,after:8,key:"body"}),
+   P(`نرسل لكم إيرادات مركزنا الصحي لشهر ${f(d.month)} ${f(d.year)} البالغ (${words?words+" دينار عراقي لا غير":f("")})، (${num?Number(num).toLocaleString("en-US"):f("")}) إلى حسابات القطاع الأيمن بوصل أصولي وجلبه لحسابات المركز.`,{s:13,before:6,after:8,key:"body"}),
    {table:{head:["ت","رقم الدفتر من","إلى","نوعه","المبلغ","التفاصيل"],w:[6,15,15,16,18,30],rows}},
    ...footer(d,"")]}},
  {id:"tajheez",name:"طلب تجهيز",file:"طلب_تجهيز",copies:["قطاع الرعاية الصحية الأولية الأيمن للعلم..... مع التقدير","الحفظ / الصادرة"],fields:[...common,
@@ -772,7 +899,7 @@ function footer(d,reg="للعلم.........مع التقدير"){
   return[
   P("",{}),
   ...(reg?[P(reg,{b:1,s:13,a:"c",before:6,after:10,key:"regards"})]:[P("",{})]),
-  {bottom:1,cols:[cs.length?[{...P("نسخة منه إلى : -",{key:"copiesL"}),s:16,u:true},...cs.map((c,i)=>({...P("- "+c),s:16,b:i===0}))]:[],SIG.map(([k])=>({...P(f(sig[k]),{a:"c"}),s:16}))],w:.32}]}
+  {bottom:1,cols:[cs.length?[{...P("نسخة منه إلى : -",{key:"copiesL"}),s:16,u:true},...cs.map(c=>({...P("- "+c),s:16,b:false}))]:[],SIG.map(([k])=>({...P(f(sig[k]),{a:"c"}),s:16}))],w:.32}]}
 function header(d){return[
   P("جمهورية العراق",{b:1,s:14,a:"c",key:"rep"}),
   {logo:1},
@@ -786,7 +913,7 @@ let store={};try{store=JSON.parse(localStorage.getItem("letters_v1")||"{}")}catc
 const FRAMES=[["none","بدون إطار"],["single","خط مفرد"],["double","خط مزدوج"],["thickthin","خط سميك ونحيف"]];
 let frame="double";try{frame=localStorage.getItem("letters_frame")||"double"}catch(e){}
 const SIG=[["rank","الصفة (السطر الأول)"],["name","الاسم"],["pos1","المنصب"],["pos2","تكملة المنصب"]];
-const SIG_DEF={rank:"طبيب اسنان ممارس",name:"د. مروان محمد احمد",pos1:"مدير مركز الرافدين النموذجي",pos2:"للرعاية الصحية الاولية"};
+const SIG_DEF={rank:"طبيب اسنان ممارس",name:"",pos1:"مدير مركز الرافدين النموذجي",pos2:"للرعاية الصحية الاولية"};
 let sig={...SIG_DEF};try{Object.assign(sig,JSON.parse(localStorage.getItem("letters_sig")||"{}"))}catch(e){}
 const saveSig=()=>{try{localStorage.setItem("letters_sig",JSON.stringify(sig))}catch(e){}};
 let logo=null; /* {url,w,h,type} */
@@ -863,7 +990,7 @@ function renderForm(){try{HID=hiddenKeys(cur,vals[cur.id]||{})}catch(e){HID=new 
       :x.date?dwrap(`<input id="${id}" data-k="${x.k}" value="${esc(v[x.k])}" placeholder="${x.ph||"اكتبي أو اختاري من التقويم"}">`,id)
       :`<input id="${id}" data-k="${x.k}" value="${esc(v[x.k])}" placeholder="${x.ph||""}"${ORG_K.includes(x.k)?' list="orgList"':""}>`;
     const lbl=v.gender==="f"?lblFor(cur,x).replace("اسم الموظف","اسم الموظفة"):lblFor(cur,x);
-    const ctl2=x.staff?`<div class="ac">${ctl}<div class="sugg" id="sugg" role="listbox" hidden></div></div><div id="badge16" hidden></div>`:ctl;
+    const ctl2=x.staff?`<div class="ac">${ctl}<div class="sugg" id="sugg" role="listbox" hidden></div></div>`:ctl;
     const bla=BLA_K.includes(x.k)?`<button type="button" class="bla${v[x.k]==="بلا"?" on":""}" data-bla="${id}" title="الكتاب بلا ${x.k.endsWith("num")?"عدد":"تاريخ"}">بلا</button>`:"";
     const cell=`<div class="f">${custMode?LBL(x,id):`<label for="${id}">${lbl}${x.req?" <b>*</b>":""}${bla}</label>`}${ctl2}</div>`;
     if(x.half){pend.push(cell);if(pend.length===2)flush()}else{flush();html+=cell}
@@ -1009,7 +1136,7 @@ function renderBar(){
   const np=Object.keys(TPL[cur.id]||{}).length;const dv=devOK();
   const bar=`<button type="button" class="ghost" id="editTxt" aria-pressed="${editMode}">${editMode?"✓ خلصت التعديل":"✎ تعديل نص الكتاب"}</button>${editMode&&dv?`<span class="tmode" role="group" aria-label="التعديل يصير"><button type="button" data-tmode="all" aria-pressed="${tplMode==="all"}">لكل كتب «${cur.name}»</button><button type="button" data-tmode="one" aria-pressed="${tplMode==="one"}">لهذا الكتاب بس</button></span>`:""}${n?`${dv?`<button type="button" class="ghost" id="pinTxt" title="يصير هذا النص هو الأساسي بكل كتب «${cur.name}» الجاية">📌 ثبّت التعديل دائماً</button>`:""}<button type="button" class="ghost" id="resetTxt">رجّع النص التلقائي (${n})</button>`:""}${np&&dv?`<button type="button" class="ghost" id="unpinTxt">رجّع الصيغة الأصلية للكتاب (${np} سطر معدّل)</button>`:""}${pinMsg?`<span class="pinmsg">${pinMsg}</span>`:""}`;
   if(tb&&tb.dataset.h!==bar){tb.innerHTML=bar;tb.dataset.h=bar}}
-function renderPaper(){renderBar();badge16();quick16();
+function renderPaper(){renderBar();quick16();
   paper.classList.toggle("editing-on",editMode);
   paper.dataset.frame=frame;
   paper.innerHTML=previewBlocks().map(b=>{
@@ -1055,13 +1182,16 @@ form.addEventListener("submit",async e=>{
   if(!String(sig.name||"").trim())miss.push({l:"اسم المدير (بالكليشة)",k:null});
   if(miss.length){msg.className="msg bad";msg.textContent="عبّي الحقول المؤشرة بـ * : "+miss.map(x=>x.l).join("، ");return}
   try{if(!check16(d))return}catch(err){msg.className="msg bad";msg.textContent=err.message;return}
-  if(["pdf16","print16"].includes(e.submitter?.id))return pdf16(e.submitter.id==="print16");
+  if(["pdf16","print16"].includes(e.submitter?.id)){
+   try{await saveRecord()}catch(e){msg.className="msg bad";msg.textContent="تعذّر الحفظ بالأرشيف. راجع الاتصال وأعد المحاولة.";return}
+   return pdf16(e.submitter.id==="print16")
+  }
   for(const x of cur.fields)if(x.keep)store[x.k]=d[x.k];
   try{localStorage.setItem("letters_v1",JSON.stringify(store))}catch(e){}
   if(!window.docx){msg.className="msg bad";msg.textContent="مكتبة Word ما تحمّلت. حدّثي الصفحة وجرّبي مرة ثانية.";return}
   const saveOnly=e.submitter&&e.submitter.id==="saveOnly";
   let saved=false;
-  try{await saveRecord();saved=true}catch(err){console.error(err)}
+  try{await saveRecord();saved=true}catch(err){msg.className="msg bad";msg.textContent="تعذر الحفظ بالأرشيف. راجع الاتصال قبل إصدار الكتاب.";return}
   const note=saved?"محفوظ بالأرشيف":"ما انحفظ بالأرشيف";
   renderForm();
   const m2=document.getElementById("msg");
@@ -1110,7 +1240,7 @@ async function saveRecord(){
   if(!arch)throw new Error("no archive");
   const d=vals[cur.id];const old=editingId&&records.find(r=>r.id===editingId);const now=Date.now();
   const rec={type:cur.id,typeName:cur.name,num:String(d.letter_num||"").trim(),date:String(d.letter_date||"").trim(),
-    emp:whoOf(d),title:String(d.emp_title||"").trim(),gender:d.gender||"m",summary:summaryOf(cur.base||cur.id,d),base:cur.base||cur.id,
+    personUid:staff.find(x=>eq24(x.n,d.emp_name))?.uid||"",emp:whoOf(d),title:String(d.emp_title||"").trim(),gender:d.gender||"m",summary:summaryOf(cur.base||cur.id,d),base:cur.base||cur.id,
     status:old?old.status:"صادر",note:old?old.note||"":"",
     vals:JSON.parse(JSON.stringify({...d,_tpl:d._tpl||(TPL[cur.id]?TPL[cur.id]:undefined)})),sig:{...sig},frame,
     createdAt:old?old.createdAt:now,updatedAt:now};
@@ -1190,7 +1320,7 @@ $("csv").addEventListener("click",async e=>{
   $("archNote").textContent="";await deliver(new Blob([csv],{type:"text/csv"}),`أرشيف_الكتب_${today.replace(/\//g,"-")}.csv`,$("archNote"));
 });
 
-function showView(v){
+function showView(v){if(!allowed23.includes(v))v=allowed23[0];
   $("viewFile").hidden=true;$("viewRead").hidden=v!=="read";if(v==="read"){phoneNew=0;rdBadge();renderRead();rdPing();if(PHONE)phoneInfo().then(()=>renderRead())}$("viewHelp").hidden=v!=="help";if(v==="help")renderHelp();$("viewWork").hidden=v!=="work";if(v==="work")renderWork();$("viewNew").hidden=v!=="new";$("viewArch").hidden=v!=="arch";$("viewStaff").hidden=v!=="staff";if(v==="staff")renderStaff();
   for(const b of $("views").children)b.setAttribute("aria-pressed",b.dataset.view===v);
   if(v==="arch")renderArch()}
@@ -1207,30 +1337,119 @@ function localArch(){
     async del(id){put(load().filter(x=>x.id!==id))}}}
 function dbArch(db){
   const col=db.collection("letters");
-  return{local:false,sub(f,err){return col.orderBy("createdAt","desc").limit(1000).onSnapshot(s=>f(s.docs.map(d=>({...d.data(),id:d.id})),s.metadata),err)},
+  return{local:false,sub(f,err){return col.orderBy("createdAt","desc").onSnapshot(s=>f(s.docs.map(d=>({...d.data(),id:d.id})),s.metadata),err)},
     async save(id,rec){if(id){await col.doc(id).set(rec);return id}const ref=col.doc();await ref.set(rec);return ref.id},
     async patch(id,p){await col.doc(id).update(p)},
     async del(id){await col.doc(id).delete()}}}
+let fromFile25=new URLSearchParams(location.hash.slice(1)).get("letter");
 function startArch(a){
   arch=a;
   const slow=setTimeout(()=>{if(!archReady){$("archNote").textContent="الأرشيف ما وصل بعد… تأكدي من الانترنت.";}},10000);
-  a.sub((rows,meta)=>{records=rows;if(!meta||!meta.fromCache){archReady=true;clearTimeout(slow);$("archNote").textContent=a.local?"ملاحظة: الأرشيف محفوظ بهذا المتصفح فقط.":""}else archReady=true;
-    renderArch();if(editingId)renderBanner();if(!$("viewFile").hidden)renderFile()},
+  a.sub((rows,meta)=>{records=rows.map(letter26);if(!meta||!meta.fromCache){archReady=true;clearTimeout(slow);$("archNote").textContent=a.local?"ملاحظة: الأرشيف محفوظ بهذا المتصفح فقط.":""}else archReady=true;
+    renderArch();
+    if(archReady&&fromFile25){
+      const id=fromFile25;fromFile25=null;
+      const r=records.find(x=>x.id===id);
+      if(r){const t=TYPES.find(x=>x.id===r.type)||TYPES.find(x=>x.id===r.base);
+       if(t){reset16();cur=t;editingId=r.id;vals[t.id]=structuredClone(r.vals||{});
+        for(const k of ["copies","dates","reasons"])if(!Array.isArray(vals[t.id][k]))vals[t.id][k]=k==="copies"?[...t.copies]:[""];
+        showView("new");renderTabs();renderForm();remember16(id)}
+       else showView("arch")
+      }else{showView("arch");$("archNote").textContent="تعذر العثور على الكتاب المطلوب."}
+    }
+    if(editingId)renderBanner();if(!$("viewFile").hidden)renderFile()},
     err=>{clearTimeout(slow);archReady=true;$("archNote").textContent="تعذّر تحميل الأرشيف ("+(err&&err.code||"")+").";renderArch()});
 }
-const DEFAULT_STAFF=[{"g": "m", "n": "احمد ارسيم مدحي مجبل", "t": "معاون صيدلي اقدم", "c": "00"}, {"g": "m", "n": "احمد خلف احمد خلف", "t": "رئيس معاون صيدلي اقدم", "c": "01"}, {"g": "m", "n": "احمد علي عباس حسين", "t": "معاون مختبر اقدم", "c": "02"}, {"g": "m", "n": "الياس محمد احمد محمد", "t": "رئيس ممرضين ماهرين اقدم", "c": "03"}, {"g": "m", "n": "حابس احمد محمد علي جاسم", "t": "رئيس ممرضين ماهرين", "c": "04"}, {"g": "m", "n": "حازم محمد احمد حسين", "t": "م.مختبر اقدم", "c": "05"}, {"g": "m", "n": "خالد وليد زكي", "t": "طبيب اسنان ممارس"}, {"g": "m", "n": "خلف عبدالله محمد حسين", "t": "معاون مختبر اقدم", "c": "06"}, {"g": "f", "n": "رجاء اذياب هيجل فجر", "t": "مساعد مختبر اقدم", "c": "07"}, {"g": "m", "n": "رعد سعيد سرحان خضير", "t": "حرفي اقدم", "c": "08"}, {"g": "f", "n": "رنا الياس علي", "t": "قابلة ماهرة", "c": "09"}, {"g": "f", "n": "ريام فراس خلف اسماعيل", "t": "معاون طبي اقدم", "c": "10"}, {"g": "f", "n": "زينب سعد سعيد", "t": "طبيبة ممارسة (طب اسرة)", "c": "11"}, {"g": "f", "n": "زينب سمير عبدالجبار", "t": "صيدلانية", "c": "12"}, {"g": "f", "n": "زينة اكرم سعدالله", "t": "ر.اطباء ممارسين بفرع اقدم", "c": "13"}, {"g": "f", "n": "سارة مظفر عبدالله", "t": "طبيبة اسنان ممارسة"}, {"g": "m", "n": "سالم حسن خضير عطاالله", "t": "رئيس ممرضين فنيين اقدم", "c": "14"}, {"g": "m", "n": "سلطان عبدالله حمد عواد", "t": "معاون مدير فني", "c": "15"}, {"g": "f", "n": "سما ليث مجيد رشيد", "t": "طبيبة اسنان ممارسة", "c": "16"}, {"g": "f", "n": "سماره ذنون شريف يونس", "t": "معاون رئيس ممرض فني", "c": "17"}, {"g": "m", "n": "سهيل نايف طه", "t": "موظف خدمات اقدم", "c": "18"}, {"g": "f", "n": "شيماء عبدالرزاق جعفر حمدي", "t": "طبيبة اسنان ممارسة", "c": "19"}, {"g": "f", "n": "صبا حسام الدين هادي", "t": "طبيبة عمومي", "c": "20"}, {"g": "m", "n": "صخر محمود علي عواد", "t": "معاون رئيس معاون مختبر", "c": "21"}, {"g": "m", "n": "صدام صالح عطية", "t": "رئيس ممرضين ماهرين اقدم", "c": "22"}, {"g": "f", "n": "ضحى خضير عبيد", "t": "ممرضة ماهرة", "c": "23"}, {"g": "m", "n": "طه محمود اخضير محمود", "t": "فيزياوي", "c": "24"}, {"g": "f", "n": "طيبة راغب يونس عبدالرحمن", "t": "صيدلانية", "c": "25"}, {"g": "f", "n": "عائشه عبدالباري محمود شوكت عبدالرحمن", "t": "طبيبة اسنان", "c": "26"}, {"g": "m", "n": "عبدالله فتحي محمد محمود", "t": "رئيس ممرضين ماهرين اقدم", "c": "27"}, {"g": "m", "n": "عدنان محمد مخلف حنون", "t": "مساعد مختبر اقدم", "c": "28"}, {"g": "f", "n": "عدويه مرعي حسن علي", "t": "ممرضة ماهرة", "c": "29"}, {"g": "m", "n": "عزيز خلف شيخو محمد", "t": "مصور شعاعي", "c": "30"}, {"g": "m", "n": "علي عضيد كمال توفيق", "t": "طبيب اسنان", "c": "31"}, {"g": "m", "n": "عمار احمد يونس يوسف", "t": "ر.اطباء عموميين اقدم", "c": "32"}, {"g": "m", "n": "عمار حبيب ابراهيم", "t": "رئيس معاون طبي اقدم", "c": "33"}, {"g": "m", "n": "عمر ليث مجيد رشيد", "t": "طبيب اسنان ممارس", "c": "34"}, {"g": "f", "n": "عنان عبدالله فتحي عبد القادر", "t": "ر.اطباء ممارسين بفرع اقدم", "c": "35"}, {"g": "m", "n": "عيسى عجل سالم", "t": "ممرض فني", "c": "36"}, {"g": "m", "n": "كرم عامر غانم", "t": "رئيس ممرضين ماهرين", "c": "37"}, {"g": "f", "n": "ليلى علي ابراهيم", "t": "قابلة فنية", "c": "38"}, {"g": "m", "n": "مالك احمد رمضان عوض", "t": "رئيس ممرضين ماهرين اقدم", "c": "39"}, {"g": "m", "n": "محمد أحمد عيسى أحمد", "t": "رئيس معاون صيدلي اقدم", "c": "43"}, {"g": "m", "n": "محمد ابراهيم سلطان", "t": "رئيس ممرضين", "c": "40"}, {"g": "m", "n": "محمد ابراهيم فرج حسن", "t": "مساعد مختبر اقدم", "c": "41"}, {"g": "m", "n": "محمد احمد عبيد حمود الاسود", "t": "رئيس ممرض فني اقدم", "c": "42"}, {"g": "m", "n": "محمد خلدون محمد جرو", "t": "طبيب اسنان ممارس", "c": "44"}, {"g": "m", "n": "محمد سمير عبدالجبار علي", "t": "تقني مختبر", "c": "45"}, {"g": "m", "n": "محمد صديق اسماعيل", "t": "طبيب اسنان اقدم", "c": "46"}, {"g": "m", "n": "محمد عكيل حمود عوض", "t": "رئيس معاون مختبر", "c": "50"}, {"g": "m", "n": "محمد علي عباس حسين الجبيسي", "t": "معاون مختبر اقدم", "c": "47"}, {"g": "m", "n": "محمد فوزي شريف", "t": "طبيب اسنان ممارس", "c": "48"}, {"g": "m", "n": "محمد مازن غانم", "t": "طبيب اسنان اقدم", "c": "49"}, {"g": "m", "n": "مروان عبد الهادي عايد صالح", "t": "رئيس مساعد مختبر اقدم", "c": "51"}, {"g": "m", "n": "مروان محمد احمد محمود", "t": "طبيب اسنان ممارس", "c": "52"}, {"g": "m", "n": "مسعود سعد سعيد", "t": "تقني مختبر"}, {"g": "m", "n": "معن علي محمود خضير", "t": "معاون صيدلي", "c": "53"}, {"g": "f", "n": "منال يونس غبين سليمان", "t": "م.بايولوجي", "c": "54"}, {"g": "f", "n": "منى محمد نور عبد الله احمد العبادة", "t": "رئيس اطباء اسنان اقدم", "c": "55"}, {"g": "f", "n": "ناديه خليف عبد خليف", "t": "ممرضة ماهرة", "c": "56"}, {"g": "f", "n": "نهله عجاج حسين عليوي", "t": "ممرضة ماهرة اقدم", "c": "57"}, {"g": "f", "n": "نور دريد طاهر", "t": "طبيبة اسنان ممارسة"}, {"g": "f", "n": "هاجر فتحي اسماعيل ابراهيم", "t": "ممرضة ماهرة", "c": "58"}, {"g": "f", "n": "هبة حاتم عبدالله علي", "t": "مساعد مختبر", "c": "59"}, {"g": "f", "n": "هبه حامد علي مال الله", "t": "مصور شعاعي", "c": "60"}, {"g": "f", "n": "ولاء حمزة حسين الياس", "t": "رئيس اطباء ممارسين بفرع اقدم", "c": "61"}, {"g": "m", "n": "وليد خالد ميزر سلطان", "t": "طبيب اسنان", "c": "62"}];
+const DEFAULT_STAFF=[];
 /* ================= STAFF ================= */
 let staff=[...DEFAULT_STAFF],staffStore=null;
+let directory24=[],stored24=[],reading24=false,ready24=false;
+const eq24=(a,b)=>String(a||'').trim().replace(/\s+/g,' ')===String(b||'').trim().replace(/\s+/g,' ');
+const key26=n=>String(n||'').trim().replace(/\s+/g,' ');
+let byName26=new Map(),byId26=new Map();
+function canon26(n){return byName26.get(key26(n))?.n||n}
+function fields26(v){
+ if(!v)return v;
+ const x={...v};
+ if(x.emp_name)x.emp_name=canon26(x.emp_name);
+ if(Array.isArray(x.noms))x.noms=x.noms.map(y=>y?.n?{...y,n:canon26(y.n)}:y);
+ if(Array.isArray(x.team))x.team=x.team.map(canon26);
+ return x
+}
+function letter26(r){
+ const x={...r};
+ if(x.vals)x.vals=fields26(x.vals);
+ if(r.vals?.emp_name||r.vals?.noms?.length){
+  const linked=byId26.get(r.personUid);
+  if(linked&&r.vals.emp_name)x.vals.emp_name=linked.n;
+  if(r.emp===whoOf(r.vals))x.emp=whoOf(x.vals);
+  else if(r.emp)x.emp=canon26(r.emp)
+ }else if(!r.vals&&r.emp)x.emp=canon26(r.emp);
+ return x
+}
+function doc26(d){return {...d,emp:canon26(d.emp),also:(d.also||[]).map(canon26)}}
+function apply24(){
+ byName26.clear();byId26.clear();
+ for(const x of directory24.filter(x=>x.approved)){
+  byId26.set(x.uid,x);
+  for(const n of [x.n,...x.aliases])byName26.set(key26(n),x)
+ }
+ const base=stored24.map(s=>{
+  const x=s.uid?byId26.get(s.uid):byName26.get(key26(s.n));
+  return x?{...s,n:x.n,uid:x.uid}:s
+ });
+ const extra=directory24.filter(x=>!base.some(s=>s.uid===x.uid||eq24(s.n,x.n)));
+ staff=[...base,...extra.map(x=>({...x,virtual24:true}))];
+ $('staffCount').textContent=staff.length;
+ if(!$('viewStaff').hidden)renderStaff();
+ if(!byId26.size)return;
+ records=records.map(letter26);edDocs=edDocs.map(doc26);
+ edEmp=canon26(edEmp);recentN=recentN.map(canon26);
+ for(const [k,v] of Object.entries(vals)){
+  const next=fields26(v);
+  if(JSON.stringify(v)!==JSON.stringify(next)){
+   Object.assign(v,next);if(cur.id===k){renderForm()}
+  }
+ }
+ renderArch();edRefresh()
+}
+
+ready24=true;
+try{const saved=JSON.parse(localStorage.getItem('letters_staff')||'null');if(Array.isArray(saved))stored24=saved.filter(x=>x&&typeof x.n==='string')}catch{}
+function newPerson24(n,t,g){return {n:n.trim().replace(/\s+/g,' '),t:t||'',g:g==='f'?'f':'m',uid:crypto.randomUUID()}}
+async function add24(n,t,g,code=''){
+ n=n.trim().replace(/\s+/g,' ');
+ if(!n)throw Error('أدخل الاسم الكامل');
+ if(staff.some(x=>eq24(x.n,canon26(n))))throw Error('هذا الاسم موجود بالدليل. اختَر الموظف من القائمة.');
+ const x=newPerson24(n,fixTitle(t),g);
+ x.code=digits16(code.trim());
+ if(x.code&&staff.some(v=>v.code===x.code))throw Error('الرقم الوظيفي مستخدم سابقاً');
+ await staffStore.save([...staff,x]);return x
+}
+if($('add24')){
+ $('add24').onclick=()=>{const dlg=$('person24');$('error24').textContent='';dlg.showModal()};
+ $('cancel24').onclick=()=>$('person24').close();
+ $('save24').onclick=async()=>{
+  $('save24').disabled=true;
+  try{const x=await add24($('name24').value,$('job24').value,$('gender24').value,$('code24').value);
+   $('person24').close();$('name24').value='';$('job24').value='';$('code24').value='';
+   if(cur.fields.some(f=>f.k==='emp_name'))pickStaff(x);
+   $('state24').textContent='تمت إضافة الموظف للدليل المشترك'
+  }catch(e){$('error24').textContent=e.message||'تعذّر حفظ الموظف'}
+  finally{$('save24').disabled=false}
+ }
+}
+
 function staffSave(){$("staffCount").textContent=staff.length;if(!staffStore)return Promise.resolve();return staffStore.save(staff).catch(err=>{$("stNote").textContent="ما انحفظ التعديل على القائمة."})}
 function startStaff(db){
   if(db){const ref=db.doc("settings/staff");
-    staffStore={save:l=>ref.set({list:l,updatedAt:Date.now()})};
-    ref.onSnapshot(sn=>{const d=sn.exists&&sn.data();if(d&&Array.isArray(d.list))staff=d.list.map(x=>({n:String(x.n||""),g:x.g==="f"?"f":"m",t:String(x.t||""),...(/^\d{2}$/.test(x.c||"")?{c:x.c}:{}),...(x.noc===true?{noc:true}:{}),...(x.neu===true?{neu:true}:{}),...(typeof x.ff==="string"&&ID.test(x.ff)?{ff:x.ff}:{}),...(typeof x.fb==="string"&&ID.test(x.fb)?{fb:x.fb}:{})}));$("staffCount").textContent=staff.length;if(!$("viewStaff").hidden)renderStaff()},()=>{})}
+    staffStore={save:l=>ref.set({list:l.filter(x=>!x.virtual24||x.ff||x.fb||x.noc).map(({virtual24,...x})=>x),updatedAt:Date.now()})};
+    ref.onSnapshot(sn=>{const d=sn.exists&&sn.data();if(d&&Array.isArray(d.list))stored24=d.list.map(x=>({...(x.uid?{uid:x.uid,code:x.code||""}:{}),n:String(x.n||""),g:x.g==="f"?"f":"m",t:String(x.t||""),...(/^\d{2}$/.test(x.c||"")?{c:x.c}:{}),...(x.noc===true?{noc:true}:{}),...(x.neu===true?{neu:true}:{}),...(typeof x.ff==="string"&&ID.test(x.ff)?{ff:x.ff}:{}),...(typeof x.fb==="string"&&ID.test(x.fb)?{fb:x.fb}:{})}));apply24()},()=>{})}
   else{try{const l=JSON.parse(localStorage.getItem("letters_staff")||"null");if(Array.isArray(l))staff=l}catch(e){}
     staffStore={save:async l=>{localStorage.setItem("letters_staff",JSON.stringify(l))}}}
   $("staffCount").textContent=staff.length}
 function staffMatch(q,n=8){q=compact16(q);if(!q)return[];const out=[];
-  for(const x of staff){const nn=compact16(x.n);const i=nn.indexOf(q);if(i<0)continue;out.push([i===0?0:nn.split(" ").some(w=>w.startsWith(q))?1:2,x])}
+  for(const x of staff){const nn=compact16(x.n+" "+(x.code||""));const i=nn.indexOf(q);if(i<0)continue;out.push([i===0?0:nn.split(" ").some(w=>w.startsWith(q))?1:2,x])}
   return out.sort((a,b)=>a[0]-b[0]||a[1].n.localeCompare(b[1].n,"ar")).slice(0,n).map(a=>a[1])}
 let sIdx=-1,sRows=[];
 /* آخر الأسماء المختارة تطلع أول الاقتراحات */
@@ -1261,15 +1480,15 @@ form.addEventListener("focusout",e=>{if(e.target.id==="i_emp_name")setTimeout(()
 /* learn new names / titles when a letter is saved */
 function learnStaff(d){const n=String(d.emp_name||"").trim();if(!n)return;markRecent(n);const t=fixTitle(d.emp_title);
   const x=staff.find(s=>norm(s.n)===norm(n));
-  if(!x){staff=[...staff,{n,g:d.gender==="f"?"f":"m",t}];staffSave()}
-  else if(t&&x.t!==t||x.g!==(d.gender==="f"?"f":"m")){staff=staff.map(s=>s===x?{...s,t:t||s.t,g:d.gender==="f"?"f":"m"}:s);staffSave()}}
+  if(!x){staff=[...staff,newPerson24(n,t,d.gender)];staffSave()}
+  }
 function renderStaff(){
   const q=norm($("stQ").value).trim();
-  const rows=staff.map((x,i)=>[x,i]).filter(([x])=>!q||compact16(x.n+" "+x.t).includes(compact16(q))).sort((a,b)=>a[0].n.localeCompare(b[0].n,"ar"));
+  const rows=staff.map((x,i)=>[x,i]).filter(([x])=>!q||compact16(x.n+" "+x.t+" "+(x.code||"")).includes(compact16(q))).sort((a,b)=>a[0].n.localeCompare(b[0].n,"ar"));
   const gn=docsOf({n:"عام"}).length;
-  $("stList").innerHTML=(gn&&!q?`<div class="strow"><button type="button" class="stname" data-file="gen">📁 كتب عامة (ما تخص موظف)<small>${nDocs(gn)}</small></button></div>`:"")+(rows.length?rows.map(([x,i])=>`<div class="strow"><button type="button" class="stname" data-file="${i}" title="فتح الإضبارة">${esc(x.n)}${(()=>{const n=docsOf(x).length;return n?`<small>${nDocs(n)}</small>`:""})()}</button>
-    <input data-st="${i}" value="${esc(x.t)}" placeholder="العنوان الوظيفي" aria-label="العنوان الوظيفي">
-    <button type="button" class="x" data-sd="${i}" aria-label="حذف">×</button></div>`).join(""):`<div class="empty">ماكو أسماء.</div>`)}
+  $("stList").innerHTML=(gn&&!q?`<div class="strow"><button type="button" class="stname" data-file="gen">📁 كتب عامة (ما تخص موظف)<small>${nDocs(gn)}</small></button></div>`:"")+(rows.length?rows.map(([x,i])=>`<div class="strow"><button type="button" class="stname" data-file="${i}" title="فتح الإضبارة">${esc(x.n)}${x.code?"<small>رقم "+esc(x.code)+"</small>":""}${(()=>{const n=docsOf(x).length;return n?`<small>${nDocs(n)}</small>`:""})()}</button>
+    <input ${x.virtual24?"disabled title=العلاوات":""} data-st="${i}" value="${esc(x.t)}" placeholder="العنوان الوظيفي" aria-label="العنوان الوظيفي">
+    <button type="button" class="x" ${x.virtual24?"hidden":""} data-sd="${i}" aria-label="حذف">×</button></div>`).join(""):`<div class="empty">ماكو أسماء.</div>`)}
 const openCards=new Set();let assetsNs=null;
 const ID=/^[A-Za-z0-9_.:-]{1,200}$/;
 const cardSrc=(x,side)=>{const a=x[side==="F"?"ff":"fb"];if(a&&ID.test(a))return"/_blob/"+a;if(x.c&&!x.noc)return`cards/${x.c}${side}.jpg`;return""};
@@ -1281,9 +1500,12 @@ function shrink(file){return new Promise((res,rej)=>{const r=new FileReader();r.
   const sc=Math.min(1,1400/Math.max(im.width,im.height));const c=document.createElement("canvas");c.width=Math.round(im.width*sc);c.height=Math.round(im.height*sc);
   c.getContext("2d").drawImage(im,0,0,c.width,c.height);c.toBlob(b=>b?res(b):rej(new Error("فشل تحويل الصورة")),"image/jpeg",.82)};im.src=r.result};r.readAsDataURL(file)})}
 $("stQ").addEventListener("input",renderStaff);
-$("stAdd").addEventListener("click",()=>{const n=$("stName").value.trim();if(!n){$("stName").focus();return}
-  if(staff.some(s=>norm(s.n)===norm(n))){$("stNote").textContent="هذا الاسم موجود بالقائمة.";return}
-  staff=[...staff,{n,g:$("stG").value,t:fixTitle($("stT").value)}];$("stName").value="";$("stT").value="";$("stNote").textContent="تمت الإضافة.";staffSave();renderStaff()});
+$("stAdd").addEventListener("click",async()=>{
+  $("stAdd").disabled=true;
+  try{await add24($("stName").value,$("stT").value,$("stG").value,$("stCode24").value);$("stCode24").value="";$("stName").value="";$("stT").value="";$("stNote").textContent="تمت الإضافة للدليل المشترك."}
+  catch(e){$("stNote").textContent=e.message||"تعذر الحفظ"}
+  finally{$("stAdd").disabled=false}
+ });
 $("stList").addEventListener("change",async e=>{const t=e.target;
   if(t.dataset.up){const i=+t.dataset.i,side=t.dataset.up,f=t.files[0];if(!f||!assetsNs)return;
     const m=document.querySelector(`[data-cmsg="${i}"]`);if(m){m.className="msg";m.textContent="جاري الرفع…"}
@@ -1326,20 +1548,20 @@ const dShow=d=>!d?"بدون تاريخ":d==="بلا"?"بلا تاريخ":d;
 function edStart(db){
   if(db){const col=db.collection("empdocs");
     edStore={save:async(id,rec)=>{if(id){await col.doc(id).set(rec);return id}const r=col.doc();await r.set(rec);return r.id},del:id=>col.doc(id).delete()};
-    col.orderBy("createdAt","desc").limit(5000).onSnapshot(s=>{edDocs=s.docs.map(d=>({...d.data(),id:d.id}));edRefresh()},()=>{})}
+    col.orderBy("createdAt","desc").onSnapshot(s=>{edDocs=s.docs.map(d=>doc26({...d.data(),id:d.id}));edRefresh()},()=>{})}
   else{const K="letters_empdocs";const load=()=>{try{return JSON.parse(localStorage.getItem(K)||"[]")}catch(e){return[]}};
-    const put=a=>{localStorage.setItem(K,JSON.stringify(a));edDocs=a;edRefresh()};edDocs=load();
+    const put=a=>{localStorage.setItem(K,JSON.stringify(a));edDocs=a.map(doc26);edRefresh()};edDocs=load().map(doc26);
     edStore={save:async(id,rec)=>{const a=load();if(id){const i=a.findIndex(x=>x.id===id);if(i>=0){a[i]={...rec,id};put(a);return id}}const nid="E"+Date.now().toString(36);a.push({...rec,id:nid});put(a);return nid},
       del:async id=>put(load().filter(x=>x.id!==id))}}}
 const nDocs=n=>n===1?"وثيقة واحدة":n===2?"وثيقتين":n>=3&&n<=10?n+" وثائق":n+" وثيقة";
 const nBooks=n=>n===1?"كتاب واحد":n===2?"كتابين":n>=3&&n<=10?n+" كتب":n+" كتاب";
 function edRefresh(){if(!$("viewStaff").hidden)renderStaff();if(!$("viewFile").hidden)renderFile()}
-const sameName=(a,b)=>{a=norm(a).replace(/\s+/g," ").trim();b=norm(b).replace(/\s+/g," ").trim();if(!a||!b)return false;if(a===b)return true;const s=a.length<b.length?a:b,l=a.length<b.length?b:a;return s.length>=8&&s.split(" ").length>=3&&l.startsWith(s+" ")};
+const sameName=(a,b)=>!!a&&!!b&&String(a).trim().replace(/\s+/g," ")===String(b).trim().replace(/\s+/g," ");
 const isRealStaff=n=>!!n&&n!=="عام"&&staff.some(s=>norm(s.n)===norm(n)||sameName(s.n,n));
 const docsOf=x=>x.n==="عام"
   ?edDocs.filter(d=>d.emp==="عام"&&!(d.also||[]).some(isRealStaff))
   :edDocs.filter(d=>sameName(d.emp,x.n)||(d.also||[]).some(n=>sameName(n,x.n)));
-function genOf(x){return records.filter(r=>{const v=r.vals||{};if(sameName(v.emp_name,x.n))return true;
+function genOf(x){return records.filter(r=>{const v=r.vals||{};if(r.personUid&&x.uid?r.personUid===x.uid:sameName(v.emp_name,x.n))return true;
   if((v.noms||[]).some(o=>sameName(o&&o.n,x.n)))return true;if((v.team||[]).some(o=>sameName(o,x.n)))return true;return false})}
 function edItems(x,withForms){
   const a=docsOf(x).filter(d=>withForms||d.cat!=="forms").map(d=>({src:"doc",id:d.id,type:d.type||"وثيقة",date:edD(d.date),num:d.num||"",cat:d.cat,from:d.from||"",note:d.note||"",subj:d.subj||"",pages:d.pages||[],by:d.by||"",editBy:d.editBy||""}));
@@ -1612,7 +1834,7 @@ function plainTray(){if(!plainPhotos.length)return"";
    <div class="msg" id="plMsg"></div></section>`}
 function printPlain(x){const w=window.open("","_blank");if(!w){alert("المتصفح منع فتح نافذة الطباعة. اسمحي للنوافذ المنبثقة وجرّبي، أو احفظي الصورة واطبعيها.");return}
   w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>طباعة</title><style>@page{margin:10mm}html,body{margin:0;height:100%}body{display:flex;align-items:center;justify-content:center}img{max-width:100%;max-height:100vh}</style></head><body><img src="${x.url}" onload="setTimeout(function(){window.print()},150)"></body></html>`);w.document.close()}
-phoneInfo().then(p=>{if(p){loadQr(()=>{});phonePoll()}});
+
 
 /* ===== تحديد حواف الورقة باليد: أربع نقاط تنسحب على الزوايا ===== */
 let cropQ=null,cropIt=null,cropDrag=-1;
@@ -1771,7 +1993,7 @@ fetch("/api/where").then(r=>r.ok?r.json():null).then(w=>{if(!w||!w.root)return;c
 let nsName=null;
 function newStaffCheck(name,hint){name=String(name||"").replace(/\s+/g," ").trim();if(name.split(" ").length<3)return false;
   const nn=norm(name);if(name==="عام"||staff.some(s=>{const sn=norm(s.n);return sn===nn||sameName(s.n,name)||sn.startsWith(nn+" ")||nn.startsWith(sn.split(" ").slice(0,3).join(" "))}))return false;
-  staff=[...staff,{n:name,g:hint&&hint.g==="f"?"f":"m",t:fixTitle(hint&&hint.t||""),neu:true}];staffSave();markRecent(name);openNewStaff(name);return true}
+  staff=[...staff,{...newPerson24(name,fixTitle(hint&&hint.t||""),hint&&hint.g),neu:true}];staffSave();markRecent(name);openNewStaff(name);return true}
 function openNewStaff(name){nsName=name;renderNs();$("nsDrawer").hidden=false}
 function renderNs(){const d=$("nsDrawer");const i=staff.findIndex(s=>s.n===nsName);if(i<0){d.hidden=true;return}const x=staff[i];
   d.innerHTML=`<div class="dh"><b>موظف جديد انضاف للقائمة</b><button type="button" class="x" id="nsClose" aria-label="إغلاق">×</button></div>
@@ -1796,49 +2018,7 @@ $("nsDrawer").addEventListener("change",async e=>{const t=e.target;const i=staff
     catch(err){$("nsMsg").className="msg bad";$("nsMsg").textContent="ما انرفعت الصورة."}return}
   if(!$("viewStaff").hidden)renderStaff()});
 
-const HELP_HTML=`<section class="hcard guide"><h3>📖 دليل البرنامج</h3>
-<details open><summary>١. الشغل اليومي</summary><ol>
-<li><b>كتاب جديد:</b> اختاري نوع الكتاب من التبويبات، عبّي الحقول يمين، والكتاب يتحدّث يسار. اضغطي «حفظ وتنزيل» فينحفظ بالأرشيف ويطلع ملف وورد.</li>
-<li><b>اسم الموظف:</b> اكتبي أول حرفين وتطلع الأسماء. آخر الأسماء اللي اخترتيها تطلع أول. إذا كتبتي اسم جديد، ينضاف للقائمة وتنفتح نافذة معلوماته.</li>
-<li><b>الأرشيف:</b> كل كتاب صادر محفوظ، تگدرين تبحثين، تفتحينه للتعديل، أو تنسخينه ككتاب جديد.</li>
-<li><b>الموظفين:</b> اضغطي على اسم الموظف فتنفتح إضبارته الكاملة: السيرة، الأوامر، الكتب، اللجان، الاستمارات، والصادر.</li>
-<li><b>قراءة الكتب:</b> صوّري الكتب أو اسحبيها، البرنامج يقراها ويعرف صاحبها، وأنتِ تفحصين الأصفر وتحفظين.</li></ol></details>
-<details><summary>٢. التعديل بنفسج بدون برمجة</summary><ol>
-<li><b>نص الكتاب:</b> «✎ تعديل نص الكتاب» فوق المعاينة ← غيّري أي سطر. التعديل يصير دائمي لكل كتب هذا النوع، والاسم والتاريخ يبقون مربوطين بالحقول.</li>
-<li><b>حقل جديد:</b> وانتِ تعدلين النص، اكتبي اسم المعلومة بين قوسين مربعين، مثل <code>[رقم الوصل]</code>، فيطلع حقل جديد يمين.</li>
-<li><b>الأزرار والخيارات:</b> «⚙ تخصيص هذا الكتاب والأزرار» فوق الحقول ← جنب كل مجموعة أزرار «✎ الخيارات»: تضيفين زر جديد وتكتبين الجملة اللي يطلعها، تغيرين الأسماء، ترتبين، أو تخفين.</li>
-<li><b>أسماء الحقول:</b> بوضع التخصيص، اكتبي الاسم الجديد بمكان اسم الحقل.</li>
-<li><b>كتاب جديد كلياً:</b> بوضع التخصيص «📄 نسخه ككتاب جديد» ← سمّيه ← غيّري نصه وأزراره مثل ما تريدين.</li>
-<li><b>ترتيب التبويبات وإخفاؤها:</b> بوضع التخصيص «قدّم/أخّر التبويب» و«إخفاء». الكتب المخفية ترجع من هاي الصفحة.</li>
-<li><b>الكليشة والشعار والإطار:</b> بأسفل حقول أي كتاب.</li>
-<li><b>المؤسسات وأنواع الكتب:</b> أي اسم جديد تكتبينه ينضاف للقائمة وحده.</li>
-<li><b>إذا خربت شي:</b> «رجّع الصيغة الأصلية للكتاب» فوق المعاينة، أو «رجّعي هذي الأزرار للأصل» بنافذة الخيارات، أو «رجّعي كل التخصيص» بهاي الصفحة.</li></ol></details>
-<details><summary>٣. التصوير من الموبايل</summary><ol>
-<li>شغّلي هوتسبوت الموبايل (آيفون: الإعدادات ← الهوتسبوت الشخصي. أندرويد: الإعدادات ← الاتصالات ← نقطة الاتصال المحمولة).</li>
-<li>اربطي اللابتوب عليه من أيقونة الواي فاي.</li>
-<li>«📷 قراءة الكتب» ← «📱 التصوير من الموبايل» ← صوّري الرمز بكاميرا الموبايل.</li>
-<li>إذا طلع بكروم «لا يتوفر اتصال بالإنترنت» والموبايل هو صاحب الهوتسبوت: افتحي الرابط بمتصفح سامسونگ، أو شغّلي بيانات الموبايل دقيقة.</li>
-<li>إذا ما يفتح أبداً: جدار الحماية. قائمة ابدأ ← <code>Allow an app through Windows Firewall</code> ← Change settings ← أشّري LettersApp على Private و Public.</li></ol></details>
-<details><summary>٤. وين الملفات وشلون أحميها</summary><ol>
-<li>كل البيانات بمجلد <b>«الكتب الرسمية»</b> (مكانه مكتوب بصفحة الموظفين، وتغيّرينه من زر «تغيير مكان الحفظ» بالنافذة الصغيرة).</li>
-<li>جواه: <b>الأضابير</b> (نسخة مرتبة لكل موظف)، <b>الكتب الصادرة</b> (ملفات الوورد)، و<b>data</b> (قاعدة البرنامج — لا تعدلين بيه بإيدج).</li>
-<li><b>النسخ الاحتياطي:</b> كل أسبوع انسخي مجلد «الكتب الرسمية» كامل لفلاشة، وخذي «نسخة الإعدادات» من فوق.</li></ol></details>
-<details><summary>٥. للمطوّر: إذا ردت تعدّل الكود بنفسك أو بأي مساعد ذكي</summary>
-<p><b>الملفات:</b></p><ul>
-<li><code>web\\index.html</code>: البرنامج كله (الواجهة، أنواع الكتب، توليد الوورد، الأرشيف، القراءة). أنواع الكتب بمصفوفة <code>const TYPES=[</code>، كل نوع بيه <code>fields</code> (الحقول) و<code>build</code> (نص الكتاب).</li>
-<li><code>server.py</code>: البرنامج اللي يشتغل على اللابتوب: يحفظ البيانات، يقرا الكتب (EasyOCR)، يعدّل الصور مثل السكنر (OpenCV)، ويستقبل صور الموبايل.</li>
-<li><code>web\\shim.js</code>: يربط الصفحة بـ server.py. <code>web\\docx.js</code>: مكتبة الوورد. <code>web\\qrcode.js</code>: الرمز.</li>
-<li><code>build_full.bat</code>: يبني البرنامج الكامل. <code>build.bat</code>: نسخة خفيفة بدون قراءة.</li></ul>
-<p><b>إعادة البناء بعد أي تعديل:</b> سكّري البرنامج، وشغّلي <code>build_full.bat</code> من مجلد المشروع. البرنامج الجديد بـ <code>dist\\LettersApp</code>.</p>
-<p><b>نص جاهز تعطيه لأي مساعد ذكي حتى يفهم المشروع:</b></p>
-<pre class="aip">هذا برنامج ويندوز بدون إنترنت لتوليد الكتب الرسمية العراقية (وزارة الصحة) كملفات Word وأرشفة كتب الموظفين.
-- الواجهة كلها بملف واحد web/index.html (HTML + JavaScript، عربي RTL). أنواع الكتب بمصفوفة TYPES: لكل نوع id و name و fields (حقول الإدخال: k مفتاح، l اسم، req إجباري، segf أزرار، when شرط ظهور) و build(d) ترجع فقرات P(text,{b,s,a,key}).
-- ملف Word يتولد بمكتبة docx.js بدالة makeDocx. الكليشة ونسخة منه بأسفل الصفحة (Footer).
-- التخزين عبر window.claude.use("db"/"assets"/"downloads") واللي ينفذه web/shim.js على server.py (Python stdlib + tkinter).
-- server.py: /api/db، /api/asset، /api/ocr (EasyOCR عربي)، /api/scan (OpenCV: قص الورقة وتعديل المنظور والإضاءة وإزالة الأصابع)، /phone و /api/inbox (رفع صور من الموبايل برمز سري).
-- البناء: build_full.bat (PyInstaller --onedir مع models و web).
-لا تغيّر أسماء المفاتيح الموجودة (k) لأن الأرشيف القديم يعتمد عليها. بعد أي تعديل على index.html تأكد إن الصفحة تنفتح بدون أخطاء.</pre></details>
-</section>`;
+const HELP_HTML="";
 
 /* ================= التخصيص بدون برمجة ================= */
 const LSget=(k,d)=>{try{const v=JSON.parse(localStorage.getItem(k)||"null");return v??d}catch(e){return d}};
@@ -1848,7 +2028,7 @@ let custMode=false,RAWMODE=false,devUnlocked=false;
 const devHash=()=>{try{return localStorage.getItem("letters_dev")||""}catch(e){return""}};
 const devLocked=()=>!!devHash();
 const devOK=()=>devUnlocked||!devLocked();
-async function devAsk(reason){if(!devLocked())return true;const p=(prompt(reason||"رمز المطور:")||"").trim();if(!p)return false;if(await sha("dev:"+p)===devHash())return true;alert("رمز المطور غير صحيح.");return false}
+async function devAsk(reason){if((devUnlocked&&!ME)||!devLocked())return true;const p=(prompt(reason||"رمز المطور:")||"").trim();if(!p)return false;if(await sha("dev:"+p)===devHash())return true;alert("رمز المطور غير صحيح.");return false}
 async function devGate(reason){if(devOK())return true;const p=(prompt(reason||"رمز المطور (للتخصيص وتغيير الأزرار):")||"").trim();if(!p)return false;
   if(await sha("dev:"+p)===devHash()){devUnlocked=true;updWorkTab();if(!$("viewHelp").hidden)renderHelp();return true}alert("رمز المطور غير صحيح.");return false}
 const saveOPTX=()=>LSset("letters_optx",OPTX),saveLBLX=()=>LSset("letters_lblx",LBLX),saveTCFG=()=>LSset("letters_tcfg",TCFG);
@@ -1988,11 +2168,11 @@ function updCard(){const u=(window.__updUrl||"");
 function renderHelp(){updWorkTab();renderMe();const v=$("viewHelp");const hidden=TYPES.filter(t=>TCFG.hide.includes(t.id));
   if(!devMode()){
     v.innerHTML=`<div class="helpgrid">${selfCard()}
-     <section class="hcard"><h3>🔄 تحديث البرنامج</h3><p class="hint">النسخة الحالية: <b>${APPVER}</b>. البرنامج يتحدّث تلقائياً أول ما يفتح إذا أكو انترنت. تگدرين تضغطين «تحقق الآن» حتى تجيبين آخر نسخة بدون ما تسكّرين البرنامج.</p><button type="button" class="go" id="updNow" style="width:auto;margin:0;padding:8px 20px">🔄 تحقق من التحديثات الآن</button><div class="msg" id="updMsg"></div></section>
+
      <section class="hcard"><h3>🔧 الإعدادات المتقدمة — للمطور</h3><p class="hint">إدارة الحسابات، والنسخ الاحتياطية، وتخصيص الأزرار والصيغ، وسجل عمل الجميع — كلها بيد المطور فقط، للحفاظ على سلامة البرنامج. إذا تحتاجين تغيير، راجعي المطور. يدخل من شاشة الدخول بزر «🔧 دخول المطور».</p></section>
      </div>${HELP_HTML}`;
     return}
-  v.innerHTML=`<div class="helpgrid">${devCodeCard()}${updCard()}${orgCard()}${usersCardDev()}
+  v.innerHTML=`<div class="helpgrid">${devCodeCard()}${usersCardDev()}
   <section class="hcard"><h3>💾 نسخة احتياطية من الإعدادات</h3><p class="hint">تحفظ كل التعديلات بملف واحد: صيغ الكتب، والأزرار، والحقول، والكتب المنسوخة، والمؤسسات، والكليشة، والشعار، وقائمة الموظفين. تنفع إذا بدّلت اللابتوب أو صار خلل. (الأرشيف والإضبارات محفوظة بمجلد «الكتب الرسمية»، وانسخها هي هم.)</p>
    <div class="row"><button type="button" class="go" id="bkOut" style="width:auto;margin:0;padding:8px 20px">⬇ حفظ نسخة الإعدادات</button><label class="ghost up" style="display:inline-flex;align-items:center;cursor:pointer">⬆ استرجاع من نسخة<input type="file" id="bkIn" accept=".json,application/json" hidden></label></div><div class="msg" id="bkMsg"></div></section>
   <section class="hcard"><h3>🗂 الكتب المخفية</h3>${hidden.length?hidden.map(t=>`<div class="row" style="align-items:center;justify-content:space-between"><span>${esc(t.name)}</span><button type="button" class="ghost" data-unhide="${t.id}">👁 رجّعه</button></div>`).join(""):`<p class="hint">ماكو كتب مخفية.</p>`}
@@ -2208,13 +2388,6 @@ function quick16(){
  $("undo16").disabled=!history16.get(cur.id)?.length;
 }
 function remember16(id){if(id){write16("last",[id,...read16("last").filter(x=>x!==id)].slice(0,10));quick16()}}
-function badge16(){
- const box=$("badge16");if(!box)return;
- const n=vals[cur.id].emp_name?.trim(),x=staff.find(x=>x.n===n);
- box.hidden=!x||!$("i_emp_name");if(box.hidden)return;
- const last=records.filter(r=>r.emp===x.n).sort((a,b)=>b.updatedAt-a.updatedAt)[0];
- box.innerHTML='<b>'+esc(x.n)+'</b> · '+esc(x.t||"العنوان غير مسجل")+' · القسم <button class="ghost" type="button" id="dept16">'+esc(jget("letters_departments",{})[x.n]||"إضافة")+'</button> <button class="ghost" type="button" id="file16">ملف الموظف</button>'+(last?'<br>آخر كتاب · '+esc(last.typeName+" "+last.date):"");
-}
 function snapshot16(){
  const a=history16.get(cur.id)||[],v=JSON.stringify(vals[cur.id]);
  if(a.at(-1)!==v)a.push(v);history16.set(cur.id,a.slice(-40));$("undo16").disabled=false
@@ -2263,9 +2436,6 @@ document.addEventListener("input",e=>{
 },true);
 form.addEventListener("click",e=>{
  const t=e.target;if(t.closest("[data-seg],[data-dl],[data-add],[data-radd],[data-rdl],#clear,#resetTxt"))snapshot16();
- const x=staff.find(x=>x.n===vals[cur.id].emp_name?.trim());
- if(x&&t.id==="file16")openFile(x);
- if(x&&t.id==="dept16"){const m=jget("letters_departments",{}),d=prompt("القسم",m[x.n]||"");if(d!=null){m[x.n]=d.trim();jset("letters_departments",m);badge16()}}
 },true);
 function check16(d){
  const dates=Array.from(form.querySelectorAll(".dw input:not([type=date]),[data-list=dates]")).filter(x=>x.value.trim());
@@ -2312,8 +2482,25 @@ async function pdf16(print){
 
 phrases16();refreshOrgs();closeStale();showLock();if($("stQ"))$("stQ").value="";
 if($("verTag"))$("verTag").textContent="نسخة "+APPVER;
-fetch("/api/appver").then(r=>r.json()).then(j=>{window.__updUrl=j.url||"";if(j.url){fetch("/api/update",{method:"POST"}).then(r=>r.json()).then(u=>{if(u&&u.updated)location.reload()}).catch(()=>{})}}).catch(()=>{});
-(async()=>{let db=null;if(window.claude)db=await claude.use("db").catch(()=>null);startArch(wrapArch(db?dbArch(db):localArch()));startStaff(db);edStart(db);edStore=wrapEd(edStore);if(window.claude){assetsNs=await claude.use("assets").catch(()=>null);edRefresh()}})();
+let checking32=false,touched32=false;
+for(const event of ['input','pointerdown','keydown'])addEventListener(event,()=>touched32=true,{once:true,capture:true});
+async function check32(){
+ if(checking32)return;
+ checking32=true;
+ try{
+ const j=await fetch('/api/appver',{cache:'no-store'}).then(r=>r.json());
+ window.__updUrl=j.url||'';
+ if(!j.url)return;
+ const u=await fetch('/api/update',{method:'POST'}).then(r=>r.json());
+ if(u.updated||Number(j.ver)>APPVER){
+  if(!touched32)location.reload();
+  else $('verTag').textContent='نزل تحديث جديد. احفظ العمل وأعد فتح البرنامج.';
+ }
+ }catch{}finally{checking32=false}
+}
+addEventListener('online',check32);check32();
+
+(async()=>{let db=null;if(window.claude)db=await claude.use("db").catch(()=>null);if(!db){document.body.textContent="تعذّر الاتصال بالأرشيف المحلي. أعد فتح البرنامج من الاختصار.";return}startArch(wrapArch(db?dbArch(db):localArch()));startStaff(db);edStart(db);edStore=wrapEd(edStore);if(window.claude){assetsNs=await claude.use("assets").catch(()=>null);edRefresh()}})();
 
 async function makeDocx(bl,fr=frame){
   const {Document,Packer,Paragraph,TextRun,ImageRun,Table,TableRow,TableCell,WidthType,AlignmentType,BorderStyle,Tab,TabStopType,Footer}=docx;
@@ -2322,7 +2509,7 @@ async function makeDocx(bl,fr=frame){
   const run=(t,q)=>new TextRun({text:t,rightToLeft:true,bold:q.b,boldComplexScript:q.b,size:q.s*2,sizeComplexScript:q.s*2,font});
   const para=p=>{const text=(p.t||"").replace(/\u0001(.*?)\u0002/g,"$1");
     return new Paragraph({bidirectional:true,alignment:p.a==="c"?AlignmentType.CENTER:AlignmentType.BOTH,
-      spacing:{before:p.before*20,after:p.after*20,line:280},
+      spacing:{before:p.before*20,after:p.after*20,line:p.compact?240:280},
       children:text?[new TextRun({text,rightToLeft:true,bold:p.b,boldComplexScript:p.b,size:p.s*2,sizeComplexScript:p.s*2,font})]:[]})};
   const none={style:BorderStyle.NONE,size:0,color:"FFFFFF"};
   const nb={top:none,bottom:none,left:none,right:none};
@@ -2347,7 +2534,7 @@ async function makeDocx(bl,fr=frame){
       kids.push(new Paragraph({alignment:AlignmentType.CENTER,spacing:{before:40,after:40},children:[new ImageRun({type:"png",data:logoBuf,transformation:{width:w,height:h}})]}))}continue}
     if(b.table){const ln={style:BorderStyle.SINGLE,size:6,color:"000000"};const bd={top:ln,bottom:ln,left:ln,right:ln};
       const ws=b.table.w.map(x=>Math.round(TW*x/100));
-      const tc=(t,i,h)=>new TableCell({width:{size:ws[i],type:WidthType.DXA},borders:bd,children:[new Paragraph({bidirectional:true,alignment:AlignmentType.CENTER,spacing:{before:40,after:40},children:t?[new TextRun({text:t,rightToLeft:true,bold:h,boldComplexScript:h,size:22,sizeComplexScript:22,font})]:[]})]});
+      const tc=(t,i,h)=>new TableCell({width:{size:ws[i],type:WidthType.DXA},borders:bd,children:[new Paragraph({bidirectional:true,alignment:AlignmentType.CENTER,spacing:{before:40,after:40},children:t?[new TextRun({text:t,rightToLeft:true,bold:h,boldComplexScript:h,size:b.table.size||22,sizeComplexScript:b.table.size||22,font})]:[]})]});
       kids.push(new Table({visuallyRightToLeft:true,width:{size:TW,type:WidthType.DXA},columnWidths:ws,
         rows:[new TableRow({tableHeader:true,children:b.table.head.map((h,i)=>tc(h,i,true))}),...b.table.rows.map(r=>new TableRow({children:r.map((c,i)=>tc(c,i,false))}))]}));
       kids.push(new Paragraph({}));continue}
@@ -2376,6 +2563,7 @@ async function makeDocx(bl,fr=frame){
 }
 
 cur=orderedTypes().find(t=>!TCFG.hide.includes(t.id))||TYPES[0];renderTabs();renderForm();
+showView(allowed23[0]);
 }
 </script>
 </body>
